@@ -444,8 +444,197 @@ load_sectors_boot:
     test eax, eax
     jnz ls_boot_halt
     mov eax, 0x100000
-    jmp rax
+    cli
+    mov rsp, 0x10000000
+    call rax
+
 ls_boot_halt:
     cli
     hlt
     jmp ls_boot_halt
+
+find_ahci_mmio:
+    push rsi
+    push rdi
+    xor r8d, r8d                ; Bus
+
+.bus:
+    xor r9d, r9d                ; Device
+
+.dev:
+    mov eax, 0x80000000
+    mov ecx, r8d
+    shl ecx, 16
+    or eax, ecx
+    mov ecx, r9d
+    shl ecx, 11
+    or eax, ecx
+    mov r10d, eax               ; Function 0 config address
+
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    cmp ax, 0xFFFF
+    je .next_dev
+
+    ; Check class code: 01:06:01 (AHCI)
+    mov eax, r10d
+    or eax, 8
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    and eax, 0xFFFFFF00
+    cmp eax, 0x01060100
+    je .found_fn0
+
+    ; Check multifunction bit
+    mov eax, r10d
+    or eax, 0x0C
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    test eax, 0x00800000
+    jz .next_dev
+
+    mov esi, 1
+
+.func:
+    mov eax, esi
+    shl eax, 8
+    add eax, r10d
+    mov edi, eax                ; Function config address
+
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    cmp ax, 0xFFFF
+    je .next_func
+
+    mov eax, edi
+    or eax, 8
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    and eax, 0xFFFFFF00
+    cmp eax, 0x01060100
+    je .found
+
+.next_func:
+    inc esi
+    cmp esi, 8
+    jb .func
+
+.next_dev:
+    inc r9d
+    cmp r9d, 32
+    jb .dev
+
+    inc r8d
+    cmp r8d, 256
+    jb .bus
+
+    jmp .fail
+
+.found_fn0:
+    mov edi, r10d
+
+.found:
+    ; Read BAR5
+    mov eax, edi
+    or eax, 0x24
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+
+    ; Require 32-bit, non-prefetchable memory BAR
+    test eax, 1
+    jnz .fail
+    mov ecx, eax
+    and ecx, 0x0E
+    jnz .fail
+    test eax, 8
+    jnz .fail
+
+    and eax, 0xFFFFFFF0
+    jz .fail
+    mov r10d, eax               ; Save physical base
+
+    ; Save PCI command register
+    mov eax, edi
+    or eax, 4
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    in ax, dx
+    movzx r8d, ax
+
+    ; Temporarily disable memory decoding and bus mastering
+    and ax, 0xFFF9
+    out dx, ax
+
+    ; Probe BAR size
+    mov eax, edi
+    or eax, 0x24
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    mov eax, 0xFFFFFFFF
+    out dx, eax
+    in eax, dx
+    mov r9d, eax
+
+    ; Restore BAR5
+    mov eax, edi
+    or eax, 0x24
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    mov eax, r10d
+    out dx, eax
+
+    ; Restore PCI command register
+    mov eax, edi
+    or eax, 4
+    mov dx, 0xCF8
+    out dx, eax
+    mov dx, 0xCFC
+    mov ax, r8w
+    out dx, ax
+
+    ; Calculate size = ~(mask & ~0xF) + 1
+    and r9d, 0xFFFFFFF0
+    not r9d
+    inc r9d
+
+    test r9d, r9d
+    jz .fail
+    cmp r9d, 0x200
+    jb .fail
+
+    ; Verify power-of-two size
+    mov ecx, r9d
+    dec ecx
+    test ecx, r9d
+    jnz .fail
+
+    ; Return
+    mov eax, r10d               ; Base
+    mov edx, r9d                ; Size
+    clc
+    pop rdi
+    pop rsi
+    ret
+
+.fail:
+    xor eax, eax
+    xor edx, edx
+    stc
+    pop rdi
+    pop rsi
+    ret

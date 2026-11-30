@@ -16,7 +16,10 @@ main :: proc() {
         "-no-crt",
         "-build-mode:obj",
         "-target:freestanding_amd64_sysv",
-        "-out:kbuild"
+        "-reloc-mode:static",
+        "-disable-red-zone",
+        "-use-single-module",
+        "-out:kbuild/kernel"
     })
     ld_cmd : [dynamic]string = {
         "ld",
@@ -46,16 +49,26 @@ main :: proc() {
     if e3 != nil do fmt.panicf("%v", e3)
     data := slice.concatenate([][]u8{one, two, three})
     e = os.write_entire_file("os.img", data)
-    os.remove("os1.img")
-    os.remove("os2.img")
-    os.remove("os3.img")
+    // os.remove("os1.img")
+    // os.remove("os2.img")
+    // os.remove("os3.img")
     if e != nil do fmt.panicf("%v", e)
     exec({"truncate", "-s", "1M", "os.img"})
-    exec({
-        "qemu-system-x86_64",
-        "-machine", "q35",
-        "-drive", "file=os.img,format=raw,if=ide",
+    process, _ := os.process_start({
+        command = {
+            "qemu-system-x86_64",
+            "-machine", "q35",
+            "-drive", "file=os.img,format=raw,if=ide",
+            "-serial", "stdio",
+            "-m", "8G",
+            "-d", "int,cpu_reset,guest_errors",
+            "-D", "qemu.log"
+        },
+        stdin = os.stdin,
+        stdout = os.stdout,
+        stderr = os.stderr,
     })
+    _, _ = os.process_wait(process)
 }
 
 exec :: proc(cmd: []string) {

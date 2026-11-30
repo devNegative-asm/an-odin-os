@@ -48,9 +48,52 @@ reloadCS:
 
     ; hlt
     ; jmp reloadCS
-    ; load the rest of the sectors (65 + ) via sata
 
+    ; Find the AHCI BAR and identity-map its MMIO range uncached.
+    call find_ahci_mmio
+    jc ahci_mmio_fail
+    mov r12, rax                 ; Physical MMIO base
+    mov r13, rdx                 ; MMIO range size
+    mov r14, rax
+    and r14, -0x200000            ; First 2 MiB page covering the range
+    lea r15, [r12 + r13]         ; End of MMIO range
+    mov rax, 0x100000000
+    cmp r15, rax
+    ja ahci_mmio_fail
+
+map_ahci_mmio_page:
+    cmp r14, r15
+    jae map_ahci_mmio_done
+
+    ; Select the page directory from the address's 1 GiB region.
+    mov rcx, r14
+    shr rcx, 30
+    lea rdi, [rel page_map_lv_3]
+    mov rdi, [rdi + rcx*8]
+    and rdi, -4096
+
+    ; Install an uncached 2 MiB identity mapping (P|RW|PWT|PCD|PS).
+    mov rax, r14
+    shr rax, 21
+    and eax, 0x1FF
+    mov rdx, r14
+    or rdx, 0x09B
+    mov [rdi + rax*8], rdx
+    invlpg [r14]
+
+    add r14, 0x200000
+    jmp map_ahci_mmio_page
+
+map_ahci_mmio_done:
+
+    ; load the rest of the sectors (65 + ) via sata
     jmp load_sectors_boot
+
+ahci_mmio_fail:
+    cli
+ahci_mmio_halt:
+    hlt
+    jmp ahci_mmio_halt
 
 %include "sataloader.asm"
 
@@ -65,6 +108,9 @@ page_map_lv_4:
 align 4096
 page_map_lv_3:
     dq (page_map_lv_2 - $$ + BASE) | 0x003
+    dq (page_map_lv_2_1 - $$ + BASE) | 0x003
+    dq (page_map_lv_2_2 - $$ + BASE) | 0x003
+    dq (page_map_lv_2_3 - $$ + BASE) | 0x003
     times 4096 - ($ - page_map_lv_3) db 0
 
 align 4096
@@ -206,6 +252,21 @@ page_map_lv_2:
     dq (0x7E << 21) | 0x183
     dq (0x7F << 21) | 0x183
     ; 128 / 512 entries
+
+
+
     times 4096 - ($ - page_map_lv_2) db 0
+
+align 4096
+page_map_lv_2_1:
+    times 4096 db 0
+
+align 4096
+page_map_lv_2_2:
+    times 4096 db 0
+
+align 4096
+page_map_lv_2_3:
+    times 4096 db 0
 
 times 0x8000-($-$$) db 0
