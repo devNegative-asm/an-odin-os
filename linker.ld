@@ -30,6 +30,12 @@ SECTIONS
         __bss_end = .;
     }
 
+    /* Keep the heap at this address in RAM without storing its zero bytes in the image. */
+    .kheap (NOLOAD) : ALIGN(4096)
+    {
+        *(.kheap .kheap.*)
+    }
+
     /DISCARD/ :
     {
         *(.comment)
