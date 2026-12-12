@@ -1,294 +1,918 @@
 package kernel
 
+import "core:fmt"
 import "base:runtime"
 import "base:intrinsics"
 
-IDT: INTERRUPT_DESCRIPTOR_TABLE
-IDT_DESC: IDT_DESCRIPTOR
-timer_ticks: u64
-
-interrupt_stack_bottom: uintptr
-interrupt_stack_top: uintptr
 
 IDT_DESCRIPTOR :: struct #packed {
-    size: u16, // One less than the size of the IDT in bytes
-    offset: rawptr,
+	size: u16, // One less than the size of the IDT in bytes
+	offset: rawptr,
 }
+GDT_DESCRIPTOR :: distinct IDT_DESCRIPTOR
 TSS64 :: struct #packed {
-    reserved0: u32,
-    rsp: [3]u64,
-    reserved1: u64,
-    ist: [7]u64,
-    reserved2: u32,
-    reserved3: u32,
-    io_map_base: u16,
-    reserved4: u16,
+	reserved0: u32,
+	rsp: [3]u64,
+	reserved1: u64,
+	ist: [7]u64,
+	reserved2: u32,
+	reserved3: u32,
+	io_map_base: u16,
+	reserved4: u16,
 }
 SEGMENT_DESCRIPTOR :: struct #packed {
-    limit_low: u16,
-    base_low: u16,
-    base_middle: u8,
-    access: u8,
-    limit_flags: u8,
-    base_high: u8,
+	limit_low: u16,
+	base_low: u16,
+	base_middle: u8,
+	access: u8,
+	limit_flags: u8,
+	base_high: u8,
 }
 TSS_DESCRIPTOR :: struct #packed {
-    segment: SEGMENT_DESCRIPTOR,
-    base_upper: u32,
-    reserved: u32,
+	segment: SEGMENT_DESCRIPTOR,
+	base_upper: u32,
+	reserved: u32,
 }
 GDT :: struct #packed {
-    null: SEGMENT_DESCRIPTOR,
-    code32: SEGMENT_DESCRIPTOR,
-    data32: SEGMENT_DESCRIPTOR,
-    code64: SEGMENT_DESCRIPTOR,
-    tss: TSS_DESCRIPTOR,
+	null: SEGMENT_DESCRIPTOR,
+	code32: SEGMENT_DESCRIPTOR,
+	data32: SEGMENT_DESCRIPTOR,
+	code64: SEGMENT_DESCRIPTOR,
+	tss: [0]TSS_DESCRIPTOR,
 }
 TSS_SELECTOR :: 0x20
 INTERRUPT_STACK_SIZE :: 16 * 1024
 #assert(INTERRUPT_STACK_SIZE >= 40 + 15*8 + 512 + 256 + 1024)
 #assert(size_of(SEGMENT_DESCRIPTOR) == 8)
 #assert(size_of(TSS_DESCRIPTOR) == 16)
-#assert(size_of(GDT) == 48)
 #assert(TSS_SELECTOR == 4 * size_of(SEGMENT_DESCRIPTOR))
 INTERRUPT_DESCRIPTOR :: struct #align(16) {
-    offset_low: u16,
-    code_segment_selector: u16,
-    packed: bit_field u16 {
-        interrupt_stack_table: int | 3,
-        _reserved: int | 5,
-        gate_type: u8 | 4,
-        _reserved1: int | 1,
-        interrupt_privelege: int | 2,
-        present: bool | 1,
-    },
-    offset_mid: u16,
-    offset_high: u32,
-    reserved: u32
+	offset_low: u16,
+	code_segment_selector: u16,
+	packed: bit_field u16 {
+		interrupt_stack_table: int | 3,
+		_reserved: int | 5,
+		gate_type: u8 | 4,
+		_reserved1: int | 1,
+		interrupt_privelege: int | 2,
+		present: bool | 1,
+	},
+	offset_mid: u16,
+	offset_high: u32,
+	reserved: u32
 }
 #assert(size_of(INTERRUPT_DESCRIPTOR) == 16)
 #assert(size_of(TSS64) == 104)
 CODE_SEGMENT_SELECTOR :: 0x18
 TIMER_VECTOR :: 0x20
 PS2_KEYBOARD_VECTOR :: 0x21
+SPURIOUS_VECTOR :: 0xff
+SELF_IPI_VECTOR :: 0xfe
 
 TRAP_VECTOR :: 3
 UD_TRAP_VECTOR :: 6
 PF_VECTOR :: 14
 GP_VECTOR :: 13
+
+APIC_BASE_MSR :u32: 0x1B
+APIC_REGISTERS_BASE :u32: 0x800
+APIC_REGISTERS_END :u32: 0xBFF
+APIC_LOCAL_ID_REGISTER :u32: (APIC_REGISTERS_BASE + 0x02)
+APIC_LOCAL_VERSION_REGISTER :u32: (APIC_REGISTERS_BASE + 0x03)
+APIC_TASK_PRIORITY_REGISTER :u32: (APIC_REGISTERS_BASE + 0x08)
+APIC_PROCESSOR_PRIORITY_REGISTER :u32: (APIC_REGISTERS_BASE + 0x0A)
+APIC_END_OF_INTERRUPT_REGISTER :u32: (APIC_REGISTERS_BASE + 0x0B)
+APIC_LOGICAL_DESTINATION_REGISTER :u32: (APIC_REGISTERS_BASE + 0x0D)
+APIC_SPURIOUS_INTERRUPT_VECTOR_REGISTER :u32: (APIC_REGISTERS_BASE + 0x0F)
+APIC_ERROR_STATUS_REGISTER :u32: (APIC_REGISTERS_BASE + 0x28)
+APIC_INTERRUPT_COMMAND_REGISTER :u32: (APIC_REGISTERS_BASE + 0x30)
+APIC_LVT_TIMER_REGISTER :u32: (APIC_REGISTERS_BASE + 0x32)
+APIC_LVT_THERMAL_SENSOR_REGISTER :u32: (APIC_REGISTERS_BASE + 0x33)
+APIC_LVT_PERFORMANCE_MONITORING_REGISTER :u32: (APIC_REGISTERS_BASE + 0x34)
+APIC_LVT_LINT_0_REGISTER :u32: (APIC_REGISTERS_BASE + 0x35)
+APIC_LVT_LINT_1_REGISTER :u32: (APIC_REGISTERS_BASE + 0x36)
+APIC_LVT_LINT_ERROR_REGISTER :u32: (APIC_REGISTERS_BASE + 0x37)
+APIC_TIMER_INITIAL_COUNT_REGISTER :u32: (APIC_REGISTERS_BASE + 0x38)
+APIC_TIMER_CURRENT_COUNT_REGISTER :u32: (APIC_REGISTERS_BASE + 0x39)
+APIC_TIMER_DIVIDE_CONFIG_REGISTER :u32: (APIC_REGISTERS_BASE + 0x3E)
+APIC_SELF_IPI_REGISTER :u32: (APIC_REGISTERS_BASE + 0x3F)
+
+RSDP :: struct #packed {
+	signature: [8]u8, // "RSD PTR "
+	checksum: u8,
+	oem_id: [6]u8,
+	revision: u8,
+	rsdt_addr: u32,
+	// when revision >= 2
+	length: u32,
+	xsdt_addr: rawptr,
+	extended_checksum: u8,
+	reserved: [3]u8,
+}
+RSDT_Header :: struct #packed {
+	signature: [4]u8 `fmt:"s"`,
+	length: u32,
+	revision: u8,
+	checksum: u8,
+	oem_id: [6]u8 `fmt:"s"`,
+	oem_table_id: [8]u8 `fmt:"s"`,
+	oem_revision: u32,
+	creator_id: u32,
+	creator_revision: u32,
+}
+ACPI_APIC_Header :: struct #packed {
+	header: RSDT_Header,
+	// neither of these are really relevant. local_apic_addr is for memory mapped xAPIC, not x2APIC
+	local_apic_addr: u32,
+	flags: u32
+}
+GenericAddressStructure :: struct #packed {
+	address_space: u8,
+	bit_width: u8,
+	bit_offset: u8,
+	access_size: u8,
+	address: u64,
+}
+FADT :: struct #packed {
+	header: RSDT_Header,
+	firmware_ctrl: u32,
+	dsdt: u32,
+	reserved: u8,
+	preferred_power_management_profile: u8,
+	sci_interrupt: u16,
+	smi_command_port: u32,
+	acpi_enable: u8,
+	acpi_disable: u8,
+	s4bios_req: u8,
+	pstate_control: u8,
+	pm1a_event_block: u32,
+	pm1b_event_block: u32,
+	pm1a_control_block: u32,
+	pm1b_control_block: u32,
+	pm2_controlb_lock: u32,
+	pm_timer_block: u32,
+	gpe0_block: u32,
+	gpe1_block: u32,
+	pm1_event_length: u8,
+	pm1_control_length: u8,
+	pm2_control_length: u8,
+	pm_timer_length: u8,
+	gpe0_length: u8,
+	gpe1_length: u8,
+	gpe1_base: u8,
+	c_state_control: u8,
+	worst_c2_latency: u16,
+	worst_c3_latency: u16,
+	flush_size: u16,
+	flush_stride: u16,
+	duty_offset: u8,
+	duty_width: u8,
+	day_alarm: u8,
+	month_alarm: u8,
+	century: u8,
+	boot_architecture_flags: u16,
+	reserved2: u8,
+	flags: u32,
+	ResetReg: GenericAddressStructure,
+	resetvalue: u8,
+	reserved3: [3]u8,
+	x_firmwarecontrol: u64,
+	x_dsdt: u64,
+	x_pm1a_event_block: GenericAddressStructure,
+	x_pm1b_event_block: GenericAddressStructure,
+	x_pm1a_control_block: GenericAddressStructure,
+	x_pm1b_control_block: GenericAddressStructure,
+	x_pm2_control_block: GenericAddressStructure,
+	x_pm_timer_block: GenericAddressStructure,
+	x_gpe0_block: GenericAddressStructure,
+	x_gpe1_block: GenericAddressStructure,
+}
+
 INTERRUPT_DESCRIPTOR_TABLE :: struct #align(4096) {
-    table: [256]INTERRUPT_DESCRIPTOR
+	table: [256]INTERRUPT_DESCRIPTOR
 }
 #assert(size_of(INTERRUPT_DESCRIPTOR_TABLE) == 4096)
 
-
-set_interrupt_gate :: proc "contextless" (vector: int, handler: proc "naked" () -> !, ist_index: u8) {
-    address := transmute(u64)handler
-    entry := &IDT.table[vector]
-    entry.offset_low = u16(address)
-    entry.code_segment_selector = CODE_SEGMENT_SELECTOR
-    entry.packed.interrupt_stack_table = int(ist_index)
-    entry.packed._reserved = 0
-    entry.packed.gate_type = 0xE
-    entry.packed._reserved1 = 0
-    entry.packed.interrupt_privelege = 0
-    entry.packed.present = true
-    entry.offset_mid = u16(address >> 16)
-    entry.offset_high = u32(address >> 32)
-    entry.reserved = 0
+CPU_APIC_PAIR :: struct {
+	cpu: u32,
+	apic: u32,
+	stack: rawptr
 }
 
-init_interrupts :: proc "contextless" () {
-    disable_interrupts()
+InterProcessorInterruptCommand :: bit_field u64 {
+	vector: u8 | 8,
+	delivery_mode: enum u8 {
+		FIXED,
+		RESERVED_1,
+		SMI,
+		RESERVED_3,
+		NMI,
+		INIT,
+		STARTUP,
+		RESERVED_7
+	} | 3,
+	destination_mode_logical: bool | 1,
+	reserved0: u8 | 2,
+	level: enum u8 {
+		DEASSERT,
+		ASSERT,
+	} | 1,
+	trigger_level: enum u8 {
+		EDGE,
+		LEVEL,
+	} | 1,
+	reserved1: u8 | 2,
+	destination_shorthand: enum u8 {
+		NONE,
+		SELF,
+		ALL_INCLUDING_SELF,
+		ALL_EXCLUDING_SELF,
+	} | 2,
+	reserved2: uint | 12,
+	destination_field: u32 | 32,
+}
 
-    // Keep descriptor and stack storage inside the kernel-owned heap.
-    tss_memory, tss_ok := heap_reserve_static(size_of(TSS64), 16)
-    gdt_memory, gdt_ok := heap_reserve_static(size_of(GDT), 16)
-    privilege_stack_memory, privilege_stack_ok := heap_reserve_static(INTERRUPT_STACK_SIZE, 16)
-    interrupt_stack_memory, interrupt_stack_ok := heap_reserve_static(INTERRUPT_STACK_SIZE, 16)
-    pf_stack_memory, pf_stack_ok := heap_reserve_static(INTERRUPT_STACK_SIZE, 16)
-    if !tss_ok || !gdt_ok || !privilege_stack_ok || !interrupt_stack_ok {
-        unexpected_interrupt_entry()
-    }
-    tss := cast(^TSS64)tss_memory
-    tss.reserved0 = 0
-    for i in 0..<len(tss.rsp) {
-        tss.rsp[i] = 0
-    }
-    tss.reserved1 = 0
-    for i in 0..<len(tss.ist) {
-        tss.ist[i] = 0
-    }
-    tss.reserved2 = 0
-    tss.reserved3 = 0
-    tss.reserved4 = 0
-    privilege_stack_top := transmute(uintptr)privilege_stack_memory + INTERRUPT_STACK_SIZE
-    interrupt_stack_bottom = transmute(uintptr)interrupt_stack_memory
-    interrupt_stack_top = interrupt_stack_bottom + INTERRUPT_STACK_SIZE
-    tss.rsp[0] = u64(privilege_stack_top)
-    tss.ist[0] = u64(interrupt_stack_top)
-    tss.io_map_base = size_of(TSS64)
+set_interrupt_gate :: proc "contextless" (vector: int, handler: proc "naked" () -> !, ist_index: u8) {
+	address := transmute(u64)handler
+	entry := &interrupt_globals.IDT.table[vector]
+	entry.offset_low = u16(address)
+	entry.code_segment_selector = CODE_SEGMENT_SELECTOR
+	entry.packed.interrupt_stack_table = int(ist_index)
+	entry.packed._reserved = 0
+	entry.packed.gate_type = 0xE
+	entry.packed._reserved1 = 0
+	entry.packed.interrupt_privelege = 0
+	entry.packed.present = true
+	entry.offset_mid = u16(address >> 16)
+	entry.offset_high = u32(address >> 32)
+	entry.reserved = 0
+}
 
-    // Preserve the boot GDT selectors and install a TSS descriptor whose base
-    // is the heap reservation. Entries 4 and 5 form the 16-byte TSS descriptor.
-    gdt := cast(^GDT)gdt_memory
-    gdt.null = SEGMENT_DESCRIPTOR{}
-    gdt.code32 = SEGMENT_DESCRIPTOR{
-        limit_low = 0xFFFF,
-        access = 0x9A,
-        limit_flags = 0xCF,
-    }
-    gdt.data32 = SEGMENT_DESCRIPTOR{
-        limit_low = 0xFFFF,
-        access = 0x92,
-        limit_flags = 0xCF,
-    }
-    gdt.code64 = SEGMENT_DESCRIPTOR{
-        limit_low = 0xFFFF,
-        access = 0x9A,
-        limit_flags = 0xAF,
-    }
-    tss_base := transmute(u64)tss_memory
-    gdt.tss.segment = SEGMENT_DESCRIPTOR{
-        limit_low = 0x67,
-        base_low = u16(tss_base),
-        base_middle = u8(tss_base >> 16),
-        access = 0x89,
-        base_high = u8(tss_base >> 24),
-    }
-    gdt.tss.base_upper = u32(tss_base >> 32)
-    gdt.tss.reserved = 0
-    gdt_desc := IDT_DESCRIPTOR{size = u16(size_of(GDT) - 1), offset = gdt_memory}
-    load_gdt(&gdt_desc)
-    load_task_register()
+interrupt_globals : struct {
+	gdt: ^GDT,
+	gdt_descriptor: GDT_DESCRIPTOR,
+	IDT: INTERRUPT_DESCRIPTOR_TABLE,
+	IDT_DESC: IDT_DESCRIPTOR,
+	timer_ticks: u64,
+	num_cpus: int,
+	startup_apic_and_cpus: [dynamic; 256]CPU_APIC_PAIR,
+	self_ipi_test: bool,
+	core_count_rendezvous: int,
+	rsdp: ^RSDP,
+	fadt: ^FADT,
+	acpi_timer_frequency: int,
+	tsc_frequency: int,
+	apic_crystal_frequency: int,
+}
 
-    for vector in 0..<256 {
-        set_interrupt_gate(vector, unexpected_interrupt_entry, 0)
-    }
-    set_interrupt_gate(TIMER_VECTOR, timer_interrupt_entry, 0)
-    set_interrupt_gate(TRAP_VECTOR, trap_interrupt_entry, 0)
-    set_interrupt_gate(UD_TRAP_VECTOR, ud_trap_interrupt_entry, 0)
-    set_interrupt_gate(PF_VECTOR, page_fault_interrupt_entry, 0)
-    set_interrupt_gate(PS2_KEYBOARD_VECTOR, keyboard_interrupt_entry, 0)
+init_x2_apic :: proc(temp_buffer: []u8) {
+	APIC_BASE :: bit_field u64 {
+		reserved_0: u8 | 8,
+		bsp: bool | 1,
+		reserved_1: bool | 1,
+		extd_x2apic: bool | 1,
+		xapic_enable: bool | 1,
+		apic_base: uintptr | 24,
+		reserved_2: uint | 28,
+	}
+	apic_base_val := transmute(APIC_BASE)read_msr(APIC_BASE_MSR)
+	apic_base_val.xapic_enable = true
+	apic_base_val.extd_x2apic = true
+	write_msr(APIC_BASE_MSR, transmute(u64)apic_base_val)
+	apic_base_val = transmute(APIC_BASE)read_msr(APIC_BASE_MSR)
 
-    IDT_DESC.size = u16(size_of(IDT) - 1)
-    IDT_DESC.offset = rawptr(&IDT)
-    load_idt(&IDT_DESC)
+	// apic remains disabled until we set bit 8 of the spurious interrupt register.
+	// this register also lets us control EOI broadcasting, which I don't think I care about (yet)
+	SPURIOUS_INTERRUPT_CONFIG :: bit_field u32 {
+		vector: u8 | 8,
+		apic_enabled: bool | 1,
+		reserved: u8 | 3,
+		broadcast_disable: bool | 1,
+	}
+	spurious := transmute(SPURIOUS_INTERRUPT_CONFIG)cast(u32)read_msr(APIC_SPURIOUS_INTERRUPT_VECTOR_REGISTER)
+	spurious.apic_enabled = true
+	spurious.vector = 0xff
+	spurious.broadcast_disable = false
+	write_msr(APIC_SPURIOUS_INTERRUPT_VECTOR_REGISTER, cast(u64)transmute(u32)spurious)
 
-    // Remap the 8259 PIC to vectors 32..47; mask all but IRQ0.
-    out_byte(0x20, 0x11)
-    out_byte(0xA0, 0x11)
-    out_byte(0x21, 0x20)
-    out_byte(0xA1, 0x28)
-    out_byte(0x21, 0x04)
-    out_byte(0xA1, 0x02)
-    out_byte(0x21, 0x01)
-    out_byte(0xA1, 0x01)
-    out_byte(0x21, 0xFC)
-    out_byte(0xA1, 0xFF)
-    out_byte(0x43, 0x36)
-    irq_clock_speed_hz := 1193182
-    irq_desired_freq_hz := 100
-    irq_req := u16((irq_clock_speed_hz + irq_desired_freq_hz / 2) / irq_desired_freq_hz)
-    if irq_req == 0 do irq_req = u16((irq_clock_speed_hz + 50)/ 100) // default to ~100hz
-    if irq_req == 0 do irq_req = 11932 // if we really fucked up, just set it to something.
+	// mask everything coming from legacy PIC. Otherwise it might send me interrupts that end up going to vectors I haven't assigned
+	out_byte(0x21, 0xFF)
+	out_byte(0xA1, 0xFF)
+	local_id := u32(read_msr(APIC_LOCAL_ID_REGISTER))
+	kprint(fmt.bprintfln(temp_buffer, "local apic id is %X", local_id))
 
-    out_byte(0x40, u8(irq_req & 0xFF))
-    out_byte(0x40, u8(irq_req >> 8))
-    enable_interrupts()
+	// guess and check. Where is the RSDP table? it can be at some unknown location within 2 ranges and I need to find it.
+	edba_ptr := cast([^][16]u8)(uintptr(((cast(^u16)uintptr(0x40E))^))<<4)
+	#assert(size_of(RSDT_Header) == 36)
+	rsdp_m: Maybe(^RSDP)
+	kprint(rawptr(edba_ptr), "\n")
+	for offset in 0..<64 {
+		maybe := edba_ptr[offset]
+		if transmute(string)maybe[:8] == "RSD PTR " {
+			rsdp_m = transmute(^RSDP)edba_ptr
+		}
+	}
+	if rsdp_m == nil {
+		guess_2_ptr := cast([^][16]u8)uintptr(0xE0000)
+		kprint(rawptr(guess_2_ptr), "\n")
+		for uintptr(guess_2_ptr) < 0x000FFFFF {
+			maybe := guess_2_ptr[0]
+			if transmute(string)maybe[:8] == "RSD PTR " {
+				rsdp_m = transmute(^RSDP)guess_2_ptr
+			}
+			guess_2_ptr = guess_2_ptr[1:]
+		}
+	}
+	// these pointers might go into unmapped memory. map them before dereferencing
+	assert(rsdp_m != nil)
+	interrupt_globals.rsdp = rsdp_m.(^RSDP)
+	checksum_bytes := (cast([^]u8)interrupt_globals.rsdp)[:20]
+	checksum :u8 = 0
+	for b in checksum_bytes do checksum += b
+	assert(checksum == 0)
+	identity_map_page(u64(interrupt_globals.rsdp.rsdt_addr) >> 12, .WRITE_BACK)
+	rsdt_header := cast(^RSDT_Header)uintptr(interrupt_globals.rsdp.rsdt_addr)
+	assert(rsdt_header.signature == "RSDT")
+	checksum_bytes = (transmute([^]u8)rsdt_header)[:rsdt_header.length]
+	for b in checksum_bytes do checksum += b
+	kprint(fmt.bprintfln(temp_buffer, "%v", rsdt_header^))
+	assert(checksum == 0)
+	entries := (cast([^]u32)uintptr(interrupt_globals.rsdp.rsdt_addr + size_of(RSDT_Header)))[:(rsdt_header.length - size_of(RSDT_Header)) / size_of(u32)]
+	found_apic_table := false
+	fadt_m: Maybe(^FADT)
+	for entry in entries {
+		//find APIC
+		header := (cast(^RSDT_Header)uintptr(entry))
+		identity_map_page(u64(entry) >> 12, .WRITE_BACK)
+		kprint(header.signature[:], "\n")
+		if header.signature == "APIC" {
+			found_apic_table = true
+			offset :uintptr= 0x2C
+			for offset + 2 <= uintptr(header.length) {
+				CPU_APIC_ENABLE_FLAGS :: bit_field u32 {
+					enabled: bool | 1,
+					online_capable: bool | 1,
+				}
+				apic_entry: ^struct #packed {
+					entry_type: u8,
+					entry_size: u8,
+					// the fact this is offset by 2 bytes is weird. The align might make it work, but I'm not taking chances.
+					entry: struct #raw_union {
+						_0_processor_local_apic: struct #packed {
+							acpi_processor_id: u8,
+							apic_id: u8,
+							flags: CPU_APIC_ENABLE_FLAGS
+						},
+						_9_processor_local_x2_apic: struct #packed {
+							reserved: [2]u8,
+							apic_id: u32,
+							flags: CPU_APIC_ENABLE_FLAGS,
+							acpi_processor_id: u32,
+						}
+					}
+				} = auto_cast (uintptr(entry) + offset)
+				if apic_entry.entry_type == 0 && (apic_entry.entry._0_processor_local_apic.flags.enabled || apic_entry.entry._0_processor_local_apic.flags.online_capable) {
+					kprint(fmt.bprintfln(temp_buffer, "found a basic apic %v", apic_entry.entry._0_processor_local_apic))
+					append(&interrupt_globals.startup_apic_and_cpus, CPU_APIC_PAIR{
+						u32(apic_entry.entry._0_processor_local_apic.acpi_processor_id),
+						u32(apic_entry.entry._0_processor_local_apic.apic_id),
+						nil
+					})
+				}
+				if apic_entry.entry_type == 9 && (apic_entry.entry._9_processor_local_x2_apic.flags.enabled || apic_entry.entry._9_processor_local_x2_apic.flags.online_capable) {
+					kprint(fmt.bprintfln(temp_buffer, "found a x2 apic %v", apic_entry.entry._9_processor_local_x2_apic))
+					append(&interrupt_globals.startup_apic_and_cpus, CPU_APIC_PAIR{
+						apic_entry.entry._9_processor_local_x2_apic.acpi_processor_id,
+						apic_entry.entry._9_processor_local_x2_apic.apic_id,
+						nil
+					})
+				}
+				offset += uintptr(apic_entry.entry_size)
+			}
+		} else if header.signature == "FACP" {
+			offset :uintptr= 0x24
+			fadt_m = cast(^FADT)header
+		}
+	}
+	assert(found_apic_table)
+	interrupt_globals.fadt = fadt_m.(^FADT)
+	kprint(fmt.bprintfln(temp_buffer, "fadt: %#v", interrupt_globals.fadt))
+	assert(interrupt_globals.fadt.pm_timer_length == 4)
+	// I don't really care if the map fails. As long as reading the timer works, we're good
+	map_timer_block()
+	acpi_time, acpi_read_success := read_acpi_timer()
+	assert(acpi_read_success)
+	kprint("# of cpus: ", len(interrupt_globals.startup_apic_and_cpus), "\n")
+	interrupt_globals.num_cpus = len(interrupt_globals.startup_apic_and_cpus)
+
+	gdt_size := size_of(GDT) + size_of(TSS_DESCRIPTOR) * interrupt_globals.num_cpus
+	gdt_memory, gdt_ok := heap_reserve_static(gdt_size, 16)
+	assert(gdt_ok)
+	interrupt_globals.gdt = cast(^GDT)gdt_memory
+	interrupt_globals.gdt.null = SEGMENT_DESCRIPTOR{}
+	interrupt_globals.gdt.code32 = SEGMENT_DESCRIPTOR{
+		limit_low = 0xFFFF,
+		access = 0x9A,
+		limit_flags = 0xCF,
+	}
+	interrupt_globals.gdt.data32 = SEGMENT_DESCRIPTOR{
+		limit_low = 0xFFFF,
+		access = 0x92,
+		limit_flags = 0xCF,
+	}
+	interrupt_globals.gdt.code64 = SEGMENT_DESCRIPTOR{
+		limit_low = 0xFFFF,
+		access = 0x9A,
+		limit_flags = 0xAF,
+	}
+	tss_descriptors := (cast([^]TSS_DESCRIPTOR)(uintptr(gdt_memory) + size_of(GDT)))[:interrupt_globals.num_cpus]
+	for &tss_descriptor in tss_descriptors {
+		privilege_stack_memory, privilege_stack_ok := heap_reserve_static(INTERRUPT_STACK_SIZE, 16)
+		interrupt_stack_memory, interrupt_stack_ok := heap_reserve_static(INTERRUPT_STACK_SIZE, 16)
+		assert(privilege_stack_ok)
+		assert(interrupt_stack_ok)
+		tss_memory, tss_ok := heap_reserve_static(size_of(TSS64), 16)
+		assert(tss_ok)
+		tss := cast(^TSS64)tss_memory
+		tss.reserved0 = 0
+		for i in 0..<len(tss.rsp) {
+			tss.rsp[i] = 0
+		}
+		tss.reserved1 = 0
+		for i in 0..<len(tss.ist) {
+			tss.ist[i] = 0
+		}
+		tss.reserved2 = 0
+		tss.reserved3 = 0
+		tss.reserved4 = 0
+		privilege_stack_top := transmute(uintptr)privilege_stack_memory + INTERRUPT_STACK_SIZE
+		interrupt_stack_bottom := transmute(uintptr)interrupt_stack_memory
+		interrupt_stack_top := interrupt_stack_bottom + INTERRUPT_STACK_SIZE
+		tss.rsp[0] = u64(privilege_stack_top)
+		tss.ist[0] = u64(interrupt_stack_top)
+		tss.io_map_base = size_of(TSS64)
+		tss_base := transmute(u64)tss_memory
+		tss_descriptor.segment = SEGMENT_DESCRIPTOR{
+			limit_low = 0x67,
+			base_low = u16(tss_base),
+			base_middle = u8(tss_base >> 16),
+			access = 0x89,
+			base_high = u8(tss_base >> 24),
+		}
+		tss_descriptor.base_upper = u32(tss_base >> 32)
+		tss_descriptor.reserved = 0
+	}
+	interrupt_globals.gdt_descriptor = GDT_DESCRIPTOR{size = u16(gdt_size - 1), offset = gdt_memory}
+	for vector in 0..<256 {
+		set_interrupt_gate(vector, unexpected_interrupt_entry, 0)
+	}
+	set_interrupt_gate(TIMER_VECTOR, timer_interrupt_entry, 0)
+	set_interrupt_gate(TRAP_VECTOR, trap_interrupt_entry, 0)
+	set_interrupt_gate(UD_TRAP_VECTOR, ud_trap_interrupt_entry, 0)
+	set_interrupt_gate(PF_VECTOR, page_fault_interrupt_entry, 0)
+	set_interrupt_gate(GP_VECTOR, gp_interrupt_entry, 0)
+	set_interrupt_gate(PS2_KEYBOARD_VECTOR, keyboard_interrupt_entry, 0)
+	set_interrupt_gate(SPURIOUS_VECTOR, spurious_interrupt_entry, 0)
+	set_interrupt_gate(SELF_IPI_VECTOR, self_ipi_interrupt_entry, 0)
+	
+	load_gdt(&interrupt_globals.gdt_descriptor)
+	__do_not_use_gdt : type_of(interrupt_globals.gdt)
+	load_task_register(u16(offset_of(__do_not_use_gdt.tss) + 16 * uintptr(get_cpu_index(local_id))))
+	interrupt_globals.IDT_DESC.size = u16(size_of(interrupt_globals.IDT) - 1)
+	interrupt_globals.IDT_DESC.offset = rawptr(&interrupt_globals.IDT)
+	load_idt(&interrupt_globals.IDT_DESC)
+
+	bootstrap_addr :: 0x27000
+	starting_esp_addr :: (bootstrap_addr + 0x08)
+	entry_point_64_addr :: (bootstrap_addr + 0x10)
+	cpus_list_addr :: (bootstrap_addr + 0x18)
+	sanity_addr :: (bootstrap_addr + 0x20)
+
+	for &cpu in interrupt_globals.startup_apic_and_cpus do if cpu.apic != local_id {
+		//16k stacks for everybody. I hope that's enough.
+		APP_STACK_SIZE :: 0x4000
+		app_stack, app_stack_ok := heap_reserve_static(APP_STACK_SIZE, 4096)
+		assert(app_stack_ok)
+		app_stack_end := uintptr(app_stack) + APP_STACK_SIZE
+		cpu.stack = rawptr(app_stack_end)
+	}
+
+	// we don't have realtime values for the timestamp counter speed, or the apic's core crystal speed.
+	// we can race them against the acpi's speed to estimate it.
+	// This isn't perfect, but it seems accurate to about 1 part in 10,000
+	{
+		starting_crystal_count := max(u32)
+		ending_crystal_count: u32
+		configure_timer_interrupt(starting_crystal_count, .ONE_SHOT, TIMER_VECTOR)
+		acpi_timer_0, _ := read_acpi_timer()
+		tsc_0 := rdtsc()
+		busy_wait_for_n_million_cycles(50)
+
+		ending_crystal_count = u32(read_msr(APIC_TIMER_CURRENT_COUNT_REGISTER))
+		acpi_timer_1, _ := read_acpi_timer()
+		tsc_1 := rdtsc()
+		stop_apic_timer(.ONE_SHOT)
+
+		kprint(fmt.bprintfln(temp_buffer, "timers:\n\tacpi: %d->%d\n\ttsc: %d->%d\n\tcrystal: %d->%d", acpi_timer_0, acpi_timer_1, tsc_0, tsc_1, ending_crystal_count, starting_crystal_count))
+		// math time yay
+		acpi_timer_frequency := 3579545.0
+		time_elapsed_s := f64(acpi_timer_1 - acpi_timer_0) / acpi_timer_frequency
+		apic_crystal_frequency := f64(starting_crystal_count - ending_crystal_count) / time_elapsed_s
+		tsc_frequency := f64(tsc_1 - tsc_0) / time_elapsed_s
+		kprint(fmt.bprintfln(temp_buffer, "frequencies:\n\tacpi: %f\n\ttsc: %f\n\tcrystal: %f", 
+			acpi_timer_frequency,
+			tsc_frequency,
+			apic_crystal_frequency
+		))
+		interrupt_globals.acpi_timer_frequency = int(acpi_timer_frequency + 0.5)
+		interrupt_globals.tsc_frequency = int(tsc_frequency + 0.5)
+		interrupt_globals.apic_crystal_frequency = int(apic_crystal_frequency + 0.5)
+	}
+
+	// we pass this info off to the cpus that are about to start by writing into their memory.
+	intrinsics.atomic_store(cast(^rawptr)uintptr(cpus_list_addr), &interrupt_globals.startup_apic_and_cpus)
+	intrinsics.atomic_store(cast(^rawptr)uintptr(entry_point_64_addr), cast(rawptr)ap_cpu_entry_point)
+	intrinsics.atomic_thread_fence(.Seq_Cst)
+	
+	init_command := InterProcessorInterruptCommand{
+		vector = 0,
+		delivery_mode = .INIT,
+		destination_mode_logical = false,
+		level = .ASSERT,
+		trigger_level = .EDGE,
+		destination_shorthand = .ALL_EXCLUDING_SELF,
+	}
+	write_msr(APIC_INTERRUPT_COMMAND_REGISTER, cast(u64)init_command)
+	kprint("sent init cmd\n")
+	busy_wait_for_n_million_cycles(50)
+
+	sipi_command := InterProcessorInterruptCommand{
+		vector = bootstrap_addr >> 12,
+		delivery_mode = .STARTUP,
+		destination_mode_logical = false,
+		level = .ASSERT,
+		trigger_level = .EDGE,
+		destination_shorthand = .ALL_EXCLUDING_SELF,
+	}
+	write_msr(APIC_INTERRUPT_COMMAND_REGISTER, cast(u64)sipi_command)
+	busy_wait_for_n_million_cycles(1)
+	kprint_exclusive("sanity: ", (cast(^u32)uintptr(sanity_addr))^, "\n")
+	
+	enable_interrupts()
+	self_ipi_command := InterProcessorInterruptCommand{
+		vector = SELF_IPI_VECTOR
+	}
+	write_msr(APIC_SELF_IPI_REGISTER, cast(u64)self_ipi_command)
+	write_msr(APIC_SELF_IPI_REGISTER, cast(u64)self_ipi_command)
+	
+	// At this point the other cores are probably up and running. Let's rendezvous
+	rendezvous_with_other_cores()
+	configure_timer_interrupt(u32((interrupt_globals.apic_crystal_frequency + 500) / 1000), .PERIODIC, TIMER_VECTOR)
+
+	for {
+		hlt()
+		kprint_exclusive(".")
+	}
+
+	hcf()
+
+
+	/* legacy PIC setup:
+		// Remap the 8259 PIC to vectors 32..47; mask all but IRQ0.
+		out_byte(0x20, 0x11)
+		out_byte(0xA0, 0x11)
+		out_byte(0x21, 0x20)
+		out_byte(0xA1, 0x28)
+		out_byte(0x21, 0x04)
+		out_byte(0xA1, 0x02)
+		out_byte(0x21, 0x01)
+		out_byte(0xA1, 0x01)
+		out_byte(0x21, 0xFC)
+		out_byte(0xA1, 0xFF)
+		out_byte(0x43, 0x36)
+		irq_clock_speed_hz := 1193182
+		irq_desired_freq_hz := 100
+		irq_req := u16((irq_clock_speed_hz + irq_desired_freq_hz / 2) / irq_desired_freq_hz)
+		if irq_req == 0 do irq_req = u16((irq_clock_speed_hz + 50)/ 100) // default to ~100hz
+		if irq_req == 0 do irq_req = 11932 // if we really fucked up, just set it to something.
+
+		out_byte(0x40, u8(irq_req & 0xFF))
+		out_byte(0x40, u8(irq_req >> 8))
+	*/
+
+	// enable_interrupts()
+}
+
+//assume we have a 5Ghz cpu, to wait for 1s is 5 billion cycles. 10ms is 50MM cycles
+//200 microseconds is 1MM cycles.
+busy_wait_for_n_million_cycles :: proc "contextless" (#any_int millions: u64) {
+	target := rdtsc() + millions * 1_000_000 //if this overflows, lol
+	for rdtsc() < target {
+		pause()
+	}
 }
 
 timer_interrupt_body :: proc "contextless" () {
-    intrinsics.atomic_add(&timer_ticks, 1)
-    handle_mouse_kb_io()
-    out_byte(0x20, 0x20)
+	intrinsics.atomic_add(&interrupt_globals.timer_ticks, 1)
+	handle_mouse_kb_io()
 }
 
-interrupt_stack_has_room :: proc "contextless" () -> bool {
-    marker: u8
-    current := transmute(uintptr)&marker
-    if current < interrupt_stack_bottom || current > interrupt_stack_top {
-        return false
-    }
-    // The entry save and this check's call frame are already on the stack.
-    // Allow up to 256 bytes for this check's own frame and keep another 1 KiB
-    // available before entering the handler body.
-    return current - interrupt_stack_bottom >= 256 + 1024
+spurious_interrupt_entry :: proc "naked" () -> ! {
+	interrupt_save_everything()
+	write_msr(APIC_END_OF_INTERRUPT_REGISTER, 0)
+	interrupt_restore_everything()
+	iretq()
+}
+
+self_ipi_body :: proc "contextless" () {
+	interrupt_globals.self_ipi_test = true
+	kprint("stop hitting yourself\n")
+}
+
+self_ipi_interrupt_entry :: proc "naked" () -> ! {
+	interrupt_save_everything()
+	self_ipi_body()
+	write_msr(APIC_END_OF_INTERRUPT_REGISTER, 0)
+	interrupt_restore_everything()
+	iretq()
 }
 
 timer_interrupt_entry :: proc "naked" () -> ! {
-    interrupt_save_everything()
-    timer_interrupt_body()
-    interrupt_restore_everything()
-    iretq()
+	interrupt_save_everything()
+	timer_interrupt_body()
+	write_msr(APIC_END_OF_INTERRUPT_REGISTER, 0)
+	interrupt_restore_everything()
+	iretq()
 }
 
 trap_interrupt_body :: proc "contextless" (rip: rawptr) -> ! {
-    kprint("Executed unexpected trap instruction at ", rip, "\n")
-    hcf()
+	kprint("Executed unexpected trap instruction at ", rip, "\n")
+	hcf()
 }
 
 keyboard_interrupt_entry :: proc "naked" () -> ! {
-    interrupt_save_everything()
-    handle_mouse_kb_io()
-    out_byte(0x20, 0x20)
-    interrupt_restore_everything()
-    iretq()
+	interrupt_save_everything()
+	handle_mouse_kb_io()
+	write_msr(APIC_END_OF_INTERRUPT_REGISTER, 0)
+	interrupt_restore_everything()
+	iretq()
 }
 
 trap_interrupt_entry:: proc "naked" () -> ! {
-    interrupt_save_everything()
-    get_rip :: asm () -> (rip: rawptr) [] {
-        mov rip, [%rsp + 120]
-    }
-    trap_interrupt_body(get_rip())
-    // interrupt_restore_everything()
+	interrupt_save_everything()
+	get_rip :: asm () -> (rip: rawptr) [#volatile] {
+		mov rip, [%rsp + 120]
+	}
+	trap_interrupt_body(get_rip())
+	// interrupt_restore_everything()
 }
 
 ud_trap_interrupt_body :: proc "contextless" (rip: rawptr) -> ! {
-    kprint("Executed invalid opcode at ", rip, "\n")
-    hcf()
+	kprint("Executed invalid opcode at ", rip, "\n")
+	hcf()
 }
 
 ud_trap_interrupt_entry :: proc "naked" () -> ! {
-    interrupt_save_everything()
-    get_rip :: asm () -> (rip: rawptr) [] {
-        mov rip, [%rsp + 120]
-    }
-    ud_trap_interrupt_body(get_rip())
-    // interrupt_restore_everything()
+	interrupt_save_everything()
+	get_rip :: asm () -> (rip: rawptr) [#volatile] {
+		mov rip, [%rsp + 120]
+	}
+	ud_trap_interrupt_body(get_rip())
+	// interrupt_restore_everything()
 }
 
 page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_address: rawptr) {
-    kprint("page fault detected at ", fault_virtual_address, " error code ", error_code, "\n")
+	PageFaultErrorCode :: bit_field u64 {
+		page_was_present: bool | 1,
+		page_access_was_write: bool | 1,
+		fault_was_in_user_mode: bool | 1,
+		// activated either by page directory entries with invalid bits set, or when a physical address exceeds the max address supported by the CPU
+		invalid_page_or_addr: bool | 1,
+		instruction_fetch: bool | 1,
+		protection_key_violation: bool | 1,
+		shadow_stack: bool | 1,
+	}
+	error := transmute(PageFaultErrorCode)error_code
 
-    // page_as_it_is := locate_edge_page_table_entry_of_addr(addr)
-    // kprint(fmt.bprintfln(temp_buffer, "%v", page_as_it_is))
+	kprint_cstring("page fault. attempting to handle\n")
+	// kprint("Page fault ", fault_virtual_address, "\n",
+	//	 "	page_was_present = ", error.page_was_present, "\n",
+	//	 "	page_access_was_write = ", error.page_access_was_write, "\n",
+	//	 "	fault_was_in_user_mode = ", error.fault_was_in_user_mode, "\n",
+	//	 "	invalid_page_or_addr = ", error.invalid_page_or_addr, "\n",
+	//	 "	instruction_fetch = ", error.instruction_fetch, "\n",
+	//	 "	protection_key_violation = ", error.protection_key_violation, "\n",
+	//	 "	shadow_stack = ", error.shadow_stack, "\n",
+	//	 "	error code = ", error_code, "\n"
+	// )
+	if (!error.fault_was_in_user_mode) && (!error.page_was_present) && (!kernel_heap_finalized) {
+		// the fault might have been in a BIOS reserved address range that we simply hadn't mapped yet.
+		// Loop through those and see if our guess is right. Assume for the moment that the address was intended to be physical.
+		fault_was_on_bios_addr_range := false
+		context = kernel_default_context
+		fault_addr := uintptr(fault_virtual_address)
+		for i := 0; address_range_table[i].recordSize > 0; i+=1 {
+			if uintptr(address_range_table[i].addr) <= fault_addr && fault_addr < uintptr(address_range_table[i].addr) + uintptr(address_range_table[i].length) {
+				fault_was_on_bios_addr_range = true
+			}
+		}
+		assert(fault_was_on_bios_addr_range)
+		identity_map_page(u64(fault_addr)>>12, .WRITE_BACK, allow_execute = false)
+		return
+	}
+
+	hcf()
+
+	// page_as_it_is := locate_edge_page_table_entry_of_addr(addr)
+	// kprint(fmt.bprintfln(temp_buffer, "%v", page_as_it_is))
 }
 
 page_fault_interrupt_entry :: proc "naked" () -> ! {
-    (asm ()  [#volatile, #preserve %rax]{
-        #byte 0x50 // push %rax
-        mov %rax, %cr2
-    })()
-    interrupt_save_everything()
-    error_code, fault_virtual_address := (asm () -> (error_code: u64, fault_virtual_address: rawptr) [#volatile, #preserve %rax]{
-        mov error_code, [%rsp + 128]
-        mov fault_virtual_address, %rax
-    })()
-    page_fault_interrupt_body(error_code, fault_virtual_address)
-    interrupt_restore_everything()
-    (asm ()  [#volatile, #preserve %rax]{
-        #byte 0x58 // pop %rax
-        #byte 0x48 // add %rsp, 8
-        #byte 0x83
-        #byte 0xc4
-        #byte 0x08
-    })()
-    iretq()
+	(asm ()  [#volatile, #preserve %rax]{
+		#byte 0x50 // push %rax
+		mov %rax, %cr2
+	})()
+	interrupt_save_everything()
+	error_code, fault_virtual_address := (asm () -> (error_code: u64, fault_virtual_address: rawptr) [#volatile, #preserve %rax]{
+		mov error_code, [%rsp + 128]
+		mov fault_virtual_address, %rax
+	})()
+	page_fault_interrupt_body(error_code, fault_virtual_address)
+	interrupt_restore_everything()
+	(asm ()  [#volatile, #preserve %rax]{
+		#byte 0x58 // pop %rax
+		#byte 0x48 // add %rsp, 8
+		#byte 0x83
+		#byte 0xc4
+		#byte 0x08
+	})()
+	iretq()
+}
+
+gp_interrupt_entry :: proc "naked" () -> ! {
+	(asm ()  [#volatile, #preserve %rax]{
+		#byte 0x50 // push %rax
+	})()
+	interrupt_save_everything()
+	error_code, faulting_rip := (asm () -> (error_code: u64, faulting_rip: rawptr) [#volatile, #preserve %rax]{
+		mov error_code, [%rsp + 128]
+		mov faulting_rip, [%rsp + 136]
+	})()
+	general_protection_fault_interrupt_body(error_code, faulting_rip)
+	interrupt_restore_everything()
+	(asm ()  [#volatile, #preserve %rax]{
+		#byte 0x58 // pop %rax
+		#byte 0x48 // add %rsp, 8
+		#byte 0x83
+		#byte 0xc4
+		#byte 0x08
+	})()
+	iretq()
+}
+
+general_protection_fault_interrupt_body :: proc "contextless" (error_code: u64, faulting_rip: rawptr) {
+	kprint("#GP encountered. Error code ", error_code, " at addr ", faulting_rip, "\n")
+	// I don't really know how to handle GP faults so, fuck it
+	hcf()
+
 }
 
 debug_proc_hcf :: proc(prefix, message: string, loc: runtime.Source_Code_Location) -> ! {
-    kprint(prefix, " ", message, " in ", loc.procedure, " @ ", loc.file_path, ":", loc.line, ":", loc.column, "\n")
-    hcf()
+	kprint(prefix, " ", message, " in ", loc.procedure, " @ ", loc.file_path, ":", loc.line, ":", loc.column, "\n")
+	hcf()
+}
+
+ap_cpu_entry_point :: proc "naked" () {
+	// in case you're wondering, this breaks horribly if we leave out #volatile
+	ap_cpu_start((asm () -> (rv: u32) [rv = %rax, #volatile] {})())
+}
+
+ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
+	// these doofuses are still using the bootstrap GDT that doesn't have a TSS segment.
+	// busy_wait_for_n_million_cycles(1)
+	load_gdt(&interrupt_globals.gdt_descriptor)
+	cpu_index := get_cpu_index(local_apic_id)
+	_gdt := interrupt_globals.gdt
+	load_task_register(u16(offset_of(_gdt.tss) + 16 * uintptr(cpu_index)))
+	interrupt_globals.IDT_DESC.size = u16(size_of(interrupt_globals.IDT) - 1)
+	interrupt_globals.IDT_DESC.offset = rawptr(&interrupt_globals.IDT)
+	// before this load_idt instruction, faults go completely unhandled.
+	kprint_exclusive("I made it! ", local_apic_id, "\n")
+	load_idt(&interrupt_globals.IDT_DESC)
+	rendezvous_with_other_cores()
+	kprint_exclusive("enabling interrupts\n")
+	SPURIOUS_INTERRUPT_CONFIG :: bit_field u32 {
+		vector: u8 | 8,
+		apic_enabled: bool | 1,
+		reserved: u8 | 3,
+		broadcast_disable: bool | 1,
+	}
+	spurious := transmute(SPURIOUS_INTERRUPT_CONFIG)cast(u32)read_msr(APIC_SPURIOUS_INTERRUPT_VECTOR_REGISTER)
+	spurious.apic_enabled = true
+	spurious.vector = 0xff
+	spurious.broadcast_disable = false
+	write_msr(APIC_SPURIOUS_INTERRUPT_VECTOR_REGISTER, cast(u64)transmute(u32)spurious)
+	enable_interrupts()
+	configure_timer_interrupt(u32((interrupt_globals.apic_crystal_frequency + 500) / 1000), .PERIODIC, TIMER_VECTOR)
+	for {
+		hlt()
+		kprint_exclusive(cpu_index)
+	}
+}
+
+rendezvous_with_other_cores :: proc "contextless" () {
+	intrinsics.atomic_add(&interrupt_globals.core_count_rendezvous, 1)
+	for intrinsics.atomic_load(&interrupt_globals.core_count_rendezvous) < interrupt_globals.num_cpus {
+		pause()
+	}
+}
+
+get_cpu_index :: proc {
+	get_cpu_index_from_apic_id,
+	get_cpu_index_without_id
+}
+
+get_cpu_index_from_apic_id :: proc "contextless" (local_apic_id: u32) -> int {
+	for apic, index in interrupt_globals.startup_apic_and_cpus {
+		if apic.apic == local_apic_id {
+			return index
+		}
+	}
+	// actually panic though
+	kprint_exclusive("unable to get cpu index\n")
+	hcf()
+}
+
+get_cpu_index_without_id :: proc "contextless" () -> int {
+	local_id := u32(read_msr(APIC_LOCAL_ID_REGISTER))
+	return get_cpu_index_from_apic_id(local_id)
+}
+
+ACPI_TimerMode :: enum u8 {
+	ONE_SHOT = 0,
+	PERIODIC = 1,
+	TSC_DEADLINE = 2,
+}
+ACPI_TimerWrite :: bit_field u64 {
+	vector: u8 | 8,
+	reserved_0: u8 | 4,
+	delivery_status: bool | 1,
+	reserved_1: u8 | 3,
+	masked: bool | 1,
+	timer_mode: ACPI_TimerMode | 2,
+}
+
+stop_apic_timer :: proc "contextless" (mode: ACPI_TimerMode) {
+	write_msr(APIC_TIMER_INITIAL_COUNT_REGISTER, 0)
+}
+
+configure_timer_interrupt :: proc "contextless" (period: u32, mode: ACPI_TimerMode, vector: u8) {
+	period := u64(period)
+	timer: ACPI_TimerWrite = {
+		vector = vector,
+		masked = false,
+		timer_mode = mode
+	}
+	write_msr(APIC_LVT_TIMER_REGISTER, cast(u64)timer)
+	write_msr(APIC_TIMER_INITIAL_COUNT_REGISTER, period)
+}
+
+map_timer_block :: proc "contextless" () -> (mapped: bool) {
+	if interrupt_globals.rsdp == nil {
+		return
+	}
+	if interrupt_globals.fadt == nil {
+		return
+	}
+	if interrupt_globals.fadt.pm_timer_length != 4 {
+		return
+	}
+	if interrupt_globals.fadt.x_pm_timer_block.address == 0 {
+		return
+	}
+	if interrupt_globals.rsdp.revision >= 2 && interrupt_globals.fadt.x_pm_timer_block.address != 0 {
+		identity_map_page(interrupt_globals.fadt.x_pm_timer_block.address >> 12, .UNCACHEABLE, allow_execute = false)
+		return true
+	}
+	return false
+}
+
+read_acpi_timer :: proc "contextless" () -> (timestamp: u32, success:bool) {
+	if interrupt_globals.rsdp == nil {
+		return
+	}
+	if interrupt_globals.fadt == nil {
+		return
+	}
+	if interrupt_globals.fadt.pm_timer_length != 4 {
+		return
+	}
+	if interrupt_globals.rsdp.revision >= 2 && interrupt_globals.fadt.x_pm_timer_block.address != 0 {
+		addr := cast(^u32)uintptr(interrupt_globals.fadt.x_pm_timer_block.address)
+		return addr^, true
+	} else {
+		if interrupt_globals.fadt.pm_timer_block > u32(max(u16)) do return 0, false
+		return in_dword(u16(interrupt_globals.fadt.pm_timer_block)), true
+	}
+
 }
