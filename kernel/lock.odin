@@ -20,3 +20,41 @@ spin_unlock :: proc "contextless" (lock: ^Spinlock) {
 spin_lock_guard :: proc "contextless" (lock: ^Spinlock) {
 	spin_lock(lock)
 }
+
+
+RecursiveSpinlock :: struct {
+	thread_id: u32,
+	count: u32,
+}
+
+recursive_spin_lock :: proc "contextless" (lock: ^RecursiveSpinlock) {
+	locked := false
+	cpu_index := u32(get_cpu_index())
+	for !locked {
+		existing_state := transmute(RecursiveSpinlock)intrinsics.atomic_load(cast(^u64)lock)
+		if existing_state.thread_id == cpu_index || existing_state.count == 0 {
+			new_state := RecursiveSpinlock{
+				thread_id = cpu_index,
+				count = existing_state.count + 1
+			}
+			old_value, swapped := intrinsics.atomic_compare_exchange_strong(transmute(^u64)lock, transmute(u64)existing_state, transmute(u64)new_state)
+			locked = swapped
+		}
+	}
+}
+
+recursive_spin_unlock :: proc "contextless" (lock: ^RecursiveSpinlock) {
+	locked := true
+	for locked {
+		existing_state := transmute(RecursiveSpinlock)intrinsics.atomic_load(cast(^u64)lock)
+		new_state := existing_state
+		new_state.count -= 1
+		old_value, swapped := intrinsics.atomic_compare_exchange_strong(transmute(^u64)lock, transmute(u64)existing_state, transmute(u64)new_state)
+		locked = !swapped
+	}
+}
+
+@(deferred_in=recursive_spin_unlock)
+recursive_spin_lock_guard :: proc "contextless" (lock: ^RecursiveSpinlock) {
+	recursive_spin_lock(lock)
+}

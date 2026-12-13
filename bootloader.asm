@@ -45,17 +45,6 @@ load_addr_map_loop:
 end_load_addr_map_loop:
 	jmp 0x2000:0x0000
 
-
-
-
-
-
-
-
-
-
-
-
 align 4
 dap:
 	db 0x10			 ; Packet size

@@ -4,23 +4,40 @@ SECTIONS
 {
     . = 0x00100000;
 
-    .text : ALIGN(16)
+    .text ALIGN(16) :
     {
         KEEP(*(.text.kmain))
         *(.text .text.*)
     }
-
-    .rodata : ALIGN(16)
+    .usermode_text ALIGN(4096) :
     {
-        *(.rodata .rodata.*)
+        *(.usermode_text .usermode_text.*)
     }
 
-    .data : ALIGN(16)
+    .usermode_data ALIGN(4096) :
+    {
+        *(.usermode_data .usermode_data.*)
+    }
+
+    .rodata ALIGN(4096) :
+    {
+        _rodata_section_start = .;
+        *(.rodata .rodata.*)
+
+        _usermode_text_start_value = .;
+        QUAD(ADDR(.usermode_text))
+        _usermode_data_start_value = .;
+        QUAD(ADDR(.usermode_data))
+        _rodata_start_value = .;
+        QUAD(ADDR(.rodata))
+    }
+
+    .data ALIGN(16) :
     {
         *(.data .data.*)
     }
 
-    .bss : ALIGN(16)
+    .bss ALIGN(16) :
     {
         __bss_start = .;
         *(.bss .bss.*)
@@ -31,7 +48,7 @@ SECTIONS
     }
 
     /* Keep the heap at this address in RAM without storing its zero bytes in the image. */
-    .kheap (NOLOAD) : ALIGN(4096)
+    .kheap ALIGN(4096) (NOLOAD) :
     {
         *(.kheap .kheap.*)
     }

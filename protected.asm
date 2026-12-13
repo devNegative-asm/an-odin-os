@@ -232,19 +232,19 @@ gdt:
 	db 0x9a ; access byte
 	db 0xcf ; limit + flags
 	db 0 ; base
-	;data
-	dw 0xffff ; limit
-	dw 0 ; base
-	db 0
-	db 0x92 ; access byte
-	db 0xcf ; limit + flags
-	db 0 ; base
 	;code x64
 	dw 0xffff ; limit
 	dw 0 ; base
 	db 0
 	db 0x9a ; access byte
 	db 0xaf ; limit + flags
+	db 0 ; base
+	;data
+	dw 0xffff ; limit
+	dw 0 ; base
+	db 0
+	db 0x92 ; access byte
+	db 0xcf ; limit + flags
 	db 0 ; base
 
 gdt_end:
@@ -254,7 +254,7 @@ protected:
 
 	
 	; update segments to use the new data segment. skip cs since that is set by the far jump
-	mov ax, 10h
+	mov ax, 18h
 	mov ds, ax
 	mov es, ax
 	mov fs, ax
@@ -272,10 +272,10 @@ protected_start:
 	and edx, ~4
 	mov cr4, edx
 
-	; set long mode enable (bit 8 of MSR 0xC0000080) and allow setting execute-disable (bit 11 of MSR 0xC0000080)
+	; set long mode enable (bit 8 of MSR 0xC0000080) and allow setting execute-disable (bit 11 of MSR 0xC0000080), and syscall_enable (bit 0)
 	mov ecx, 0xC0000080
 	rdmsr
-	or  eax, (1 << 8) | (1 << 11)
+	or  eax, (1 << 8) | (1 << 11) | 1
 	wrmsr
 
 	; pick level 4 page table
@@ -287,12 +287,12 @@ protected_start:
 	or ecx, (1 << 31) | (1 << 0)
 	mov cr0, ecx
 
-	mov ax, 0x10
+	mov ax, 0x18
 	mov ds, ax
 	mov es, ax
 	mov fs, ax
 	mov gs, ax
-	jmp 0x18:reloadCS
+	jmp 0x10:reloadCS
 
 BITS 64
 default rel
@@ -569,7 +569,7 @@ secondary_cpu_bootstrap_post_data:
 BITS 32
 protected_ap:
 	; update segments to use the new data segment. skip cs since that is set by the far jump
-	mov ax, 10h
+	mov ax, 18h
 	mov ds, ax
 	mov es, ax
 	mov fs, ax
@@ -585,10 +585,10 @@ protected_ap:
 	or edx, 1536
 	mov cr4, edx
 
-	; set long mode enable (bit 8 of MSR 0xC0000080) and allow setting execute-disable (bit 11 of MSR 0xC0000080)
+	; set long mode enable (bit 8 of MSR 0xC0000080) and allow setting execute-disable (bit 11 of MSR 0xC0000080), and syscall_enable (bit 0)
 	mov ecx, 0xC0000080
 	rdmsr
-	or  eax, (1 << 8) | (1 << 11)
+	or  eax, (1 << 8) | (1 << 11) | 1
 	wrmsr
 
 	; pick level 4 page table
@@ -600,12 +600,12 @@ protected_ap:
 	or ecx, (1 << 31) | (1 << 0)
 	mov cr0, ecx
 
-	mov ax, 0x10
+	mov ax, 0x18
 	mov ds, ax
 	mov es, ax
 	mov fs, ax
 	mov gs, ax
-	jmp 0x18:reloadCS_ap
+	jmp 0x10:reloadCS_ap
 
 BITS 64
 reloadCS_ap:
@@ -651,7 +651,7 @@ find_my_apic_loop:
 
 this_cpu_does_not_exist:
 	cli
-	halt
+	hlt
 	jmp this_cpu_does_not_exist
 
 found_my_apic:

@@ -19,7 +19,7 @@ main :: proc() {
 		"-no-crt",
 		"-build-mode:obj",
 		"-target:freestanding_amd64_sysv",
-		"-reloc-mode:static",
+		"-reloc-mode:pic",
 		"-disable-red-zone",
 		"-o:speed",
 		"-use-single-module",

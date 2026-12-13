@@ -14,6 +14,7 @@ BIOS_CHAR :: struct {
 	color: BIOS_COLOR,
 }
 BIOS_PIXELS : ^[2000]BIOS_CHAR = auto_cast uintptr(0xB8000)
+kernel_min_addr :: uintptr(0x100000)
 
 RealmodeFarPointer :: struct {
 	offset: u16,
@@ -108,6 +109,10 @@ AddressRange :: struct #packed {
 		addr_range_error_log: bool | 1,
 		_reserved: u32 | 28
 	}
+}
+RamRange :: struct {
+	min_addr: uintptr,
+	length: uintptr
 }
 
 // these are assigned by the bootloader. Trust the process.
@@ -281,9 +286,9 @@ kprint :: proc "contextless" (args: ..Whatever) {
 	}
 }
 
-kprint_lock: Spinlock
+kprint_lock: RecursiveSpinlock
 kprint_exclusive :: proc "contextless" (args: ..Whatever) {
-	spin_lock_guard(&kprint_lock)
+	recursive_spin_lock_guard(&kprint_lock)
 	kprint(..args)
 }
 
@@ -303,6 +308,7 @@ kernel_heap_metadata : struct {
 
 static_heap_mutex: Spinlock
 kernel_heap_finalized: bool = false
+kernel_dynamic_allocator_initialized: bool = false
 // Reserves an aligned, non-freeing region for kernel structures that need a
 // stable address for the lifetime of the kernel.
 // Once the flag `kernel_heap_finalized` is true, we can't call this anymore.
@@ -331,7 +337,10 @@ heap_reserve_static :: proc "contextless" (#any_int size, alignment: uintptr, lo
 	end := aligned_offset + size
 	kernel_heap_metadata.reserved_static = int(end)
 	base := transmute(uintptr)&kheap[0]
-	return rawptr(base + aligned_offset), true
+	memory = rawptr(base + aligned_offset)
+	success = true
+	memfill_u8(memory, 0, auto_cast size)
+	return
 }
 
 //todo: finish this allocator
@@ -378,6 +387,13 @@ serial_logger : runtime.Logger = {
 
 kernel_default_context: runtime.Context
 
+@(export)
+sink: rawptr
+
+@(rodata, private="file")
+_rodata_placeholder := 3
+
+
 @(export, link_name="kmain", link_section=".text.kmain")
 main :: proc "contextless" () {
 	// We start with 256 Mib mapped. The end of this will be our stack.
@@ -397,6 +413,9 @@ main :: proc "contextless" () {
 	context.logger = serial_logger
 	kernel_default_context = context
 	
+	intrinsics.atomic_store(cast(^int)&sink, intrinsics.atomic_load(&_rodata_placeholder))
+	sink = auto_cast usermode_entry
+	
 	disable_interrupts()
 	// reading the rtc takes a while because we need to wait ~1s for the update cycle.
 	// we could make this async, but for now just commenting it out.
@@ -408,54 +427,58 @@ main :: proc "contextless" () {
 		BIOS_PIXELS[5] = {color = BIOS_COLOR_WHITE, char = 'N'}
 	}
 
-	for i := 0; address_range_table[i].recordSize > 0; i+=1 {
-		kprint("addr: ", address_range_table[i].addr, "\n")
-		kprint("type: ", AddressRangeTypeString[address_range_table[i].type], "\n")
-		kprint("length: ", address_range_table[i].length, "\n")
-		kprint("error log: ", address_range_table[i].extended_attributes.addr_range_error_log, "\n")
-	}
+	// identity map a couple user mode pages
+	// this is fucking stupid: I don't know if odin or the linker is to blame, but these are defined as addresses loaded into memory in .rodata.
+	// taking the address here SHOULD give me a pointer into rodata, but IT DOESNT! It gives me the actual value that is in memory there???
+	start_of_user_text := u64(uintptr(&_usermode_text_section_start))
+	start_of_user_data := u64(uintptr(&_usermode_data_section_start))
+	start_of_kernel_rodata := u64(uintptr(&_rodata_section_start))
+
+	kprint("user code starts at", rawptr(&_usermode_text_section_start), "\n")
+
+	// so I would like to identity map these, but I can't. identity_map_page chokes when the page is already mapped at a higher level.
+
+	
+	// for page_index := uintptr()>>12; page_index < (uintptr(&_usermode_data_section_start)>>12); page_index+=1 {
+	// 	identity_map_page(u64(page_index), .WRITE_BACK, allow_execute = true, allow_write = false, allow_user_access = true)
+	// }
+	// for page_index := uintptr(&_usermode_data_section_start)>>12; page_index < (uintptr(&_rodata_section_start)>>12); page_index+=1 {
+	// 	identity_map_page(u64(page_index), .WRITE_BACK, allow_execute = false, allow_write = true, allow_user_access = true)
+	// }
 
 	assert(cpuid.supports_x2_apic, "this OS only supports x2 apic")
 	temporaries_buffer, temporaries_buffer_ok := heap_reserve_static(8192,4096)
 	assert(temporaries_buffer_ok)
 	temp_buffer := (cast([^]u8)temporaries_buffer)[:8192]
-	kprint(fmt.bprintfln(temp_buffer, "%#v", cpuid))    
+	kprint(fmt.bprintfln(temp_buffer, "%#v", cpuid))
 	init_x2_apic(temp_buffer)
 
 	BIOS_PIXELS[5] = {color = BIOS_COLOR_WHITE, char = 'Y'}
 
 	serial_write_byte('\n')
 
-	kprint_s("^_^\n")
-	kprint(1, " greetings from serial\n")
-	kprint_s("^_^\n")
+	kprint_exclusive("^_^\n")
+	kprint_exclusive(1, " greetings from serial\n")
+	kprint_exclusive("^_^\n")
 
-	context.logger.procedure(context.logger.data, .Debug, "test", {.Procedure})
 	#assert(offset_of(VBE_CONTROLLER_INFO, video_mode_ptr) == 14)
-	for i := 0; address_range_table[i].recordSize > 0; i+=1 {
-		kprint("addr: ", address_range_table[i].addr, "\n")
-		kprint("type: ", AddressRangeTypeString[address_range_table[i].type], "\n")
-		kprint("length: ", address_range_table[i].length, "\n")
-		kprint("error log: ", address_range_table[i].extended_attributes.addr_range_error_log, "\n")
-	}
-
 	vbe_oem_string_ptr := cast(cstring)far_pointer_to_ptr(vbe_ptr.oem_string_ptr)
-	kprint(vbe_oem_string_ptr, "\n", cast(rawptr)vbe_oem_string_ptr, "\n")
+	kprint_exclusive(vbe_oem_string_ptr, "\n", cast(rawptr)vbe_oem_string_ptr, "\n")
 	
 	video_mode_ptr := cast([^]i16)far_pointer_to_ptr(vbe_ptr.video_mode_ptr)
 	for (video_mode_ptr[0] != -1) {
-		kprint("mode: ", rawptr(uintptr(video_mode_ptr[0])), " loc @ ", rawptr(video_mode_ptr), "\n")
+		kprint_exclusive("mode: ", rawptr(uintptr(video_mode_ptr[0])), " loc @ ", rawptr(video_mode_ptr), "\n")
 		video_mode_ptr = video_mode_ptr[1:]
 	}
 
-	kprint("selected mode = ", vbe_mode_info.bits_per_pixel, "bpp, ", vbe_mode_info.x_resolution, " x ", vbe_mode_info.y_resolution, " px\n")
-	kprint("red field = ", vbe_mode_info.direct_color_red_field_pos, " mask = ", vbe_mode_info.direct_color_red_mask_size, "\n")
-	kprint("green field = ", vbe_mode_info.direct_color_green_field_pos, " mask = ", vbe_mode_info.direct_color_green_mask_size, "\n")
-	kprint("blue field = ", vbe_mode_info.direct_color_blue_field_pos, " mask = ", vbe_mode_info.direct_color_blue_mask_size, "\n")
-	kprint("planes count = ", vbe_mode_info.number_of_planes, "\n")
-	kprint("ptr = ", rawptr(uintptr(vbe_mode_info.phys_base_pointer)), "\n")
+	kprint_exclusive("selected mode = ", vbe_mode_info.bits_per_pixel, "bpp, ", vbe_mode_info.x_resolution, " x ", vbe_mode_info.y_resolution, " px\n")
+	kprint_exclusive("red field = ", vbe_mode_info.direct_color_red_field_pos, " mask = ", vbe_mode_info.direct_color_red_mask_size, "\n")
+	kprint_exclusive("green field = ", vbe_mode_info.direct_color_green_field_pos, " mask = ", vbe_mode_info.direct_color_green_mask_size, "\n")
+	kprint_exclusive("blue field = ", vbe_mode_info.direct_color_blue_field_pos, " mask = ", vbe_mode_info.direct_color_blue_mask_size, "\n")
+	kprint_exclusive("planes count = ", vbe_mode_info.number_of_planes, "\n")
+	kprint_exclusive("ptr = ", rawptr(uintptr(vbe_mode_info.phys_base_pointer)), "\n")
 	graphics_buffer_extent := uintptr(vbe_mode_info.y_resolution) * uintptr(vbe_mode_info.bytes_per_scanline)
-	kprint("extent = ", graphics_buffer_extent, "\n")
+	kprint_exclusive("extent = ", graphics_buffer_extent, "\n")
 
 	write_combining_enabled := false
 	// MTTR stuff makes cache configuration simpler, but it's probably too coarse grained to use seriously. It only allows examining individual address bits, and we are limited to some small number of regions.
@@ -489,11 +512,20 @@ main :: proc "contextless" () {
 		identity_map_page(page_index, .WRITE_COMBINING)
 	}
 
-	// if true do hcf()
-	// 43151562
-	// 31754482
-	// 13746386
-	// kprint(fmt.bprintfln(temp_buffer, "boot time = %v", boot_time))
+	kernel_heap_finalized = true
+
+
+	ram_memory_ranges: [dynamic; 1024]RamRange
+	// if address_range_table[i].extended_attributes.addr_range_error_log || address_range_table[i].type != .MEMORY {}
+	kprint_exclusive(fmt.bprintfln(temp_buffer, "kernel heap offset = %x", kernel_heap_metadata.reserved_static))
+	for i := 0; address_range_table[i].recordSize > 0; i+=1 {
+		kprint_exclusive("addr: ", address_range_table[i].addr, "\n")
+		kprint_exclusive("type: ", AddressRangeTypeString[address_range_table[i].type], "\n")
+		kprint_exclusive("length: ", address_range_table[i].length, "\n")
+		kprint_exclusive("error log: ", address_range_table[i].extended_attributes.addr_range_error_log, "\n")
+	}
+
+
 	last_reported_tick: u64 = 0
 
 	// wait for the mouse to be set up, then configure the keyboard for scan code set 2. Temporarily disable scancodes so we don't get user input
@@ -521,10 +553,10 @@ main :: proc "contextless" () {
 				if res >= 1 && res <= 3 {
 					keyboard_scan_code_set = int(res)
 				} else {
-					kprint("kb responded with unrecognized mode number ", res, "\n")
+					kprint_exclusive("kb responded with unrecognized mode number ", res, "\n")
 				}
 				
-				kprint("kb is in mode ", keyboard_scan_code_set, "\n")
+				kprint_exclusive("kb is in mode ", keyboard_scan_code_set, "\n")
 				ordered_remove(&kb_mouse_info.incoming_keyboard_buffer, 0)
 				break
 			}
@@ -541,9 +573,18 @@ main :: proc "contextless" () {
 		}
 		hlt()
 	}
-
 	fill : u8 = 0x88
+	kprint_exclusive(fmt.bprintfln(temp_buffer, "info = %v", vbe_mode_info))
+	kprint_exclusive(fmt.bprintfln(temp_buffer, 
+		"Looking at the mode info phys base pointer %p\n" +
+		"It points through the table %v",
+		rawptr(uintptr(vbe_mode_info.phys_base_pointer)),
+		locate_edge_page_table_entry_of_addr(vbe_mode_info.phys_base_pointer)))
+
+
 	cls({r = fill})
+	kprint_exclusive(fmt.bprintfln(temp_buffer, "info = %v", vbe_mode_info))
+	kprint_exclusive("made it past kb setup\n")
 	for {
 		hlt()
 		// input mouse & keyboard handling. Without the lock, we might be racing with the interrupt handler
@@ -555,17 +596,10 @@ main :: proc "contextless" () {
 			key_events: [dynamic; KBM_BUFFER_SIZE]KeyInfo = {}
 			_ = dangerous_read_next_keys(&key_events)
 			for key_event in key_events {
-				kprint(fmt.bprintfln(temp_buffer, "%v", key_event))
 				if key_event.pressed {
 					if key_event.code == .KEY_UP && key_event.pressed {
 						fill += 0x11
-						time := rdtsc()
-						tick := intrinsics.atomic_load(&interrupt_globals.timer_ticks)
 						cls({r = fill})
-						time2 := rdtsc()
-						tick2 := intrinsics.atomic_load(&interrupt_globals.timer_ticks)
-						kprint("time diff: ", time2 - time, "\n")
-						kprint("tick diff: ", tick2 - tick, "\n")
 					} else if key_event.code == .KEY_DOWN {
 						fill -= 0x11
 						cls({r = fill})
@@ -576,28 +610,34 @@ main :: proc "contextless" () {
 	}
 }
 
+memfill_u32 :: asm(base: rawptr, fill: u32, count: u64) [base = %rdi, fill = %rax, count = %rcx, #clobber %ecx, #preserve %eax, #clobber %edi, #clobber memory, #clobber %flags] {
+	cld
+	rep
+	stosd
+}
+memfill_u16 :: asm(base: rawptr, fill: u16, count: u64) [base = %rdi, fill = %rax, count = %rcx, #clobber %ecx, #preserve %eax, #clobber %edi, #clobber memory, #clobber %flags] {
+	cld
+	rep
+	stosw
+}
+memfill_u8 :: asm(base: rawptr, fill: u8, count: u64) [base = %rdi, fill = %rax, count = %rcx, #clobber %ecx, #preserve %eax, #clobber %edi, #clobber memory, #clobber %flags] {
+	cld
+	rep
+	stosb
+}
 cls :: proc "contextless"(color: Color) {
-	memfill_u32 :: asm(base: u32, fill: u32, count: u32) [base = %edi, fill = %eax, count = %ecx, #clobber %ecx, #preserve %eax, #clobber %edi, #clobber memory, #clobber %flags] {
-		cld
-		rep
-		stosd
-	}
-	memfill_u16 :: asm(base: u32, fill: u16, count: u32) [base = %edi, fill = %eax, count = %ecx, #clobber %ecx, #preserve %eax, #clobber %edi, #clobber memory, #clobber %flags] {
-		cld
-		rep
-		stosw
-	}
-	if vbe_mode_info.bits_per_pixel == 32 {
+	vbe_mode := vbe_mode_info^
+	if vbe_mode.bits_per_pixel == 32 {
 		color := format_color(color, u32)
-		for j in 0..<u32(vbe_mode_info.y_resolution) {
-			pixel := vbe_mode_info.phys_base_pointer + u32(vbe_mode_info.bytes_per_scanline) * j
-			memfill_u32(pixel, color, u32(vbe_mode_info.x_resolution))
+		for j in 0..<u32(vbe_mode.y_resolution) {
+			pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j))
+			memfill_u32(pixel, color, u64(vbe_mode.x_resolution))
 		}
-	} else if vbe_mode_info.bits_per_pixel == 16 {
+	} else if vbe_mode.bits_per_pixel == 16 {
 		color := format_color(color, u16)
-		for j in 0..<u32(vbe_mode_info.y_resolution) {
-			pixel := vbe_mode_info.phys_base_pointer + u32(vbe_mode_info.bytes_per_scanline) * j
-			memfill_u16(pixel, color, u32(vbe_mode_info.x_resolution))
+		for j in 0..<u32(vbe_mode.y_resolution) {
+			pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j))
+			memfill_u16(pixel, color, u64(vbe_mode.x_resolution))
 		}
 	}
 }
@@ -627,4 +667,13 @@ format_color :: proc "contextless" (color: Color, $output_type: typeid) -> outpu
 	return output_type((red << vbe_mode_info.direct_color_red_field_pos) |
 			(green << vbe_mode_info.direct_color_green_field_pos) |
 			(blue << vbe_mode_info.direct_color_blue_field_pos))
+}
+
+foreign {
+	@(link_name="_usermode_text_start_value")
+	_usermode_text_section_start: rawptr
+	@(link_name="_usermode_data_start_value")
+	_usermode_data_section_start: rawptr
+	@(link_name="_rodata_start_value")
+	_rodata_section_start: rawptr
 }

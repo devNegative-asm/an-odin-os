@@ -116,10 +116,14 @@ PageEntryPtr :: union {^PageEntryLevel4, ^PageEntryLevel3, ^PageEntryLevel2, ^Pa
 
 locate_edge_page_table_entry_of_addr :: proc {
 	locate_edge_page_table_entry_of_addr_u64,
+	locate_edge_page_table_entry_of_addr_u32,
 	locate_edge_page_table_entry_of_addr_int,
 	locate_edge_page_table_entry_of_addr_uint,
 	locate_edge_page_table_entry_of_addr_uintptr,
 	locate_edge_page_table_entry_of_addr_rawptr,
+}
+locate_edge_page_table_entry_of_addr_u32 :: proc "contextless" (addr: u32)-> (entry: PageEntryPtr) {
+	return locate_edge_page_table_entry_of_addr_uintptr(uintptr(addr))
 }
 locate_edge_page_table_entry_of_addr_u64 :: proc "contextless" (addr: u64)-> (entry: PageEntryPtr) {
 	return locate_edge_page_table_entry_of_addr_uintptr(uintptr(addr))
@@ -177,7 +181,7 @@ cache_bools :: proc "contextless" (setting: CachingSetting)-> (pat: bool, write_
 	return setting == .WRITE_COMBINING, setting == .WRITE_THROUGH, setting == .UNCACHEABLE
 }
 
-identity_map_page :: proc "preserve/none" (page_index: u64, caching: CachingSetting, allow_execute:=false, allow_write:=true) {
+identity_map_page :: proc "preserve/none" (page_index: u64, caching: CachingSetting, allow_execute:=false, allow_write:=true, allow_user_access:=false) {
 	addr := page_index << 12
 	page_table := locate_edge_page_table_entry_of_addr(addr)
 	switch p in page_table {
@@ -204,7 +208,7 @@ identity_map_page :: proc "preserve/none" (page_index: u64, caching: CachingSett
 			})
 			flush_tlb(transmute(rawptr)page_table)
 			flush_tlb(transmute(rawptr)addr)
-			#must_tail identity_map_page(page_index, caching)
+			#must_tail identity_map_page(page_index, caching, allow_execute, allow_write, allow_user_access)
 			return
 		case ^PageEntryLevel3:
 			kprint("Allocating L2")
@@ -240,7 +244,7 @@ identity_map_page :: proc "preserve/none" (page_index: u64, caching: CachingSett
 			intrinsics.atomic_store(cast(^u64)p, transmute(u64)new_page)
 			flush_tlb(transmute(rawptr)new_page)
 			flush_tlb(transmute(rawptr)addr)
-			#must_tail identity_map_page(page_index, caching)
+			#must_tail identity_map_page(page_index, caching, allow_execute, allow_write, allow_user_access)
 			return
 		case ^PageEntryLevel2:
 			kprint("Allocating L1", "\n")
@@ -277,7 +281,7 @@ identity_map_page :: proc "preserve/none" (page_index: u64, caching: CachingSett
 			intrinsics.atomic_store(cast(^u64)p, transmute(u64)new_page)
 			flush_tlb(transmute(rawptr)new_page)
 			flush_tlb(transmute(rawptr)addr)
-			#must_tail identity_map_page(page_index, caching)
+			#must_tail identity_map_page(page_index, caching, allow_execute, allow_write, allow_user_access)
 			return
 		case ^PageEntryLevel1:
 			pat, write_through, cache_disable := cache_bools(caching)
@@ -288,7 +292,7 @@ identity_map_page :: proc "preserve/none" (page_index: u64, caching: CachingSett
 				new_page = {
 					present = true,
 					allow_write = allow_write,
-					allow_user_access = false,
+					allow_user_access = allow_user_access,
 					write_through = write_through,
 					cache_disable = cache_disable,
 					accessed = false,
