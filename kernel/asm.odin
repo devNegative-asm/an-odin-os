@@ -58,9 +58,13 @@ interrupt_save_everything :: asm() [#volatile, #clobber memory, #align_stack, #p
 	push %r13
 	push %r14
 	push %r15
+	mov %rbp, %rsp
+	and %rsp, -16
 }
 
-interrupt_restore_everything :: asm() [#volatile, #clobber memory] {
+interrupt_restore_everything :: asm() [#volatile, #clobber memory, #preserve %rdi, #preserve %rbp] {
+	
+	#byte 0x48 #byte 0x89 #byte 0xec //mov rsp,rbp
 	pop %r15
 	pop %r14
 	pop %r13
@@ -215,6 +219,12 @@ write_msr :: asm(msr: u32, value: u64) [msr = %ecx, value = %rax, #clobber %rdx,
 
 rdtsc :: asm() -> (timestamp: u64) [timestamp = %rax, #clobber %rdx, #clobber %flags] {
 	rdtsc
+	shl %rdx, 32
+	add %rax, %rdx
+}
+
+rdtscp :: asm() -> (timestamp: u64, cpu_index: u32) [timestamp = %rax, cpu_index = %rcx, #clobber %rdx, #clobber %flags] {
+	rdtscp
 	shl %rdx, 32
 	add %rax, %rdx
 }

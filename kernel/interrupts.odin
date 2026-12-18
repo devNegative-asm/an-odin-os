@@ -1,5 +1,6 @@
 package kernel
 
+import "core:mem"
 import "core:fmt"
 import "base:runtime"
 import "base:intrinsics"
@@ -20,7 +21,7 @@ TSS64 :: struct #packed {
 	io_map_base: u16,
 	reserved4: u16,
 }
-SEGMENT_DESCRIPTOR_2 :: bit_field u64 {
+SEGMENT_DESCRIPTOR :: bit_field u64 {
 	limit_low: u16 | 16,
 	base_address_low: u32 | 24,
 	accessed_flag: bool | 1,
@@ -37,31 +38,22 @@ SEGMENT_DESCRIPTOR_2 :: bit_field u64 {
 	granularity: bool | 1,
 	base_high: u8 | 8,
 }
-SEGMENT_DESCRIPTOR :: struct #packed {
-	limit_low: u16,
-	base_low: u16,
-	base_middle: u8,
-	access: u8,
-	limit_flags: u8,
-	base_high: u8,
-}
 TSS_DESCRIPTOR :: struct #packed {
-	segment: SEGMENT_DESCRIPTOR_2,
+	segment: SEGMENT_DESCRIPTOR,
 	base_upper: u32,
 	reserved: u32,
 }
 GDT :: struct #packed {
-	null: SEGMENT_DESCRIPTOR_2,
-	code32: SEGMENT_DESCRIPTOR_2,
-	code64: SEGMENT_DESCRIPTOR_2,
-	data32: SEGMENT_DESCRIPTOR_2,
-	user_data64: SEGMENT_DESCRIPTOR_2,
-	user_code64: SEGMENT_DESCRIPTOR_2,
+	null: SEGMENT_DESCRIPTOR,
+	code32: SEGMENT_DESCRIPTOR,
+	code64: SEGMENT_DESCRIPTOR,
+	data32: SEGMENT_DESCRIPTOR,
+	user_data64: SEGMENT_DESCRIPTOR,
+	user_code64: SEGMENT_DESCRIPTOR,
 	tss: [0]TSS_DESCRIPTOR,
 }
 INTERRUPT_STACK_SIZE :: 16 * 1024
 #assert(INTERRUPT_STACK_SIZE >= 40 + 15*8 + 512 + 256 + 1024)
-#assert(size_of(SEGMENT_DESCRIPTOR) == 8)
 #assert(size_of(TSS_DESCRIPTOR) == 16)
 INTERRUPT_DESCRIPTOR :: struct #align(16) {
 	offset_low: u16,
@@ -118,6 +110,7 @@ IA32_STAR_MSR :: 0xC0000081
 IA32_LSTAR_MSR :: 0xC0000082
 IA32_CSTAR_MSR :: 0xC0000083
 IA32_SFMASK_MSR :: 0xC0000084
+IA32_TSC_AUX_MSR :: 0xC0000103
 
 RSDP :: struct #packed {
 	signature: [8]u8, // "RSD PTR "
@@ -271,7 +264,8 @@ set_interrupt_gate :: proc "contextless" (vector: int, handler: proc "naked" () 
 }
 
 PerCoreInfo :: struct {
-	
+	user_commandpage: uintptr,
+	in_syscall: bool
 }
 
 interrupt_globals : struct {
@@ -282,7 +276,7 @@ interrupt_globals : struct {
 	timer_ticks: u64,
 	num_cpus: int,
 	startup_apic_and_cpus: [dynamic; 256]CPU_APIC_PAIR,
-	cpu_info: [256]PerCoreInfo,
+	per_core_info: [256]PerCoreInfo,
 	self_ipi_test: bool,
 	core_count_rendezvous: int,
 	rsdp: ^RSDP,
@@ -290,6 +284,7 @@ interrupt_globals : struct {
 	acpi_timer_frequency: int,
 	tsc_frequency: int,
 	apic_crystal_frequency: int,
+	initial_cpu_index: int
 }
 
 init_x2_apic :: proc(temp_buffer: []u8) {
@@ -422,8 +417,12 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 		}
 	}
 	assert(found_apic_table)
+	cpu_index := get_cpu_index(local_id)
+	write_msr(IA32_TSC_AUX_MSR, u64(u32(get_cpu_index(local_id))))
+	assert(get_cpu_index() == cpu_index)
+	interrupt_globals.initial_cpu_index = cpu_index
 	interrupt_globals.fadt = fadt_m.(^FADT)
-	kprint(fmt.bprintfln(temp_buffer, "fadt: %#v", interrupt_globals.fadt))
+	// kprint(fmt.bprintfln(temp_buffer, "fadt: %#v", interrupt_globals.fadt))
 	assert(interrupt_globals.fadt.pm_timer_length == 4)
 	// I don't really care if the map fails. As long as reading the timer works, we're good
 	map_timer_block()
@@ -436,8 +435,8 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 	gdt_memory, gdt_ok := heap_reserve_static(gdt_size, 16)
 	assert(gdt_ok, "GDT IS OK")
 	interrupt_globals.gdt = cast(^GDT)gdt_memory
-	interrupt_globals.gdt.null = SEGMENT_DESCRIPTOR_2{}
-	interrupt_globals.gdt.code32 = SEGMENT_DESCRIPTOR_2{
+	interrupt_globals.gdt.null = SEGMENT_DESCRIPTOR{}
+	interrupt_globals.gdt.code32 = SEGMENT_DESCRIPTOR{
 		limit_low = 0xFFFF,
 		limit_high = 0xF,
 		writeable_data_readable_code = true,
@@ -449,7 +448,7 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 		db = true,
 		long_mode = false,
 	}
-	interrupt_globals.gdt.data32 = SEGMENT_DESCRIPTOR_2{
+	interrupt_globals.gdt.data32 = SEGMENT_DESCRIPTOR{
 		limit_low = 0xFFFF,
 		limit_high = 0xF,
 		writeable_data_readable_code = true,
@@ -461,7 +460,7 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 		db = true,
 		long_mode = false,
 	}
-	interrupt_globals.gdt.code64 = SEGMENT_DESCRIPTOR_2{
+	interrupt_globals.gdt.code64 = SEGMENT_DESCRIPTOR{
 		limit_low = 0xFFFF,
 		limit_high = 0xF,
 		writeable_data_readable_code = true,
@@ -472,7 +471,7 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 		granularity = true,
 		long_mode = true,
 	}
-	interrupt_globals.gdt.user_data64 = interrupt_globals.gdt.code32
+	interrupt_globals.gdt.user_data64 = interrupt_globals.gdt.data32
 	interrupt_globals.gdt.user_code64 = interrupt_globals.gdt.code64
 	interrupt_globals.gdt.user_data64.privelege_level = 3
 	interrupt_globals.gdt.user_code64.privelege_level = 3
@@ -504,7 +503,7 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 		tss.ist[0] = u64(interrupt_stack_top)
 		tss.io_map_base = size_of(TSS64)
 		tss_base := transmute(u64)tss_memory
-		tss_descriptor.segment = SEGMENT_DESCRIPTOR_2{
+		tss_descriptor.segment = SEGMENT_DESCRIPTOR{
 			limit_low = 0x67,
 			base_address_low = u32(tss_base) & 0xFFFFFF,
 			accessed_flag = true,
@@ -538,7 +537,7 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 	set_interrupt_gate(SELF_IPI_VECTOR, self_ipi_interrupt_entry, 0)
 
 	load_gdt(&interrupt_globals.gdt_descriptor)
-	load_task_register(u16(offset_of((GDT{}).tss) + 16 * uintptr(get_cpu_index(local_id))))
+	load_task_register(u16(offset_of((GDT{}).tss) + 16 * uintptr(get_cpu_index())))
 	interrupt_globals.IDT_DESC.size = u16(size_of(interrupt_globals.IDT) - 1)
 	interrupt_globals.IDT_DESC.offset = rawptr(&interrupt_globals.IDT)
 	load_idt(&interrupt_globals.IDT_DESC)
@@ -641,11 +640,13 @@ busy_wait_for_n_million_cycles :: proc "contextless" (#any_int millions: u64) {
 	}
 }
 
-timer_interrupt_body :: proc "contextless" () {
+timer_interrupt_body :: proc "contextless" (user_stack, user_rip: uintptr, interrupted_user: bool) {
 	cpu_index := get_cpu_index()
-	if cpu_index == 0 {
+	if cpu_index == interrupt_globals.initial_cpu_index {
 		intrinsics.atomic_add(&interrupt_globals.timer_ticks, 1)
 		handle_mouse_kb_io()
+	} else {
+		if interrupted_user do syscall_body(0, 0, .INTERRUPT)
 	}
 }
 
@@ -671,7 +672,15 @@ self_ipi_interrupt_entry :: proc "naked" () -> ! {
 
 timer_interrupt_entry :: proc "naked" () -> ! {
 	interrupt_save_everything()
-	timer_interrupt_body()
+	user_stack, user_rip, interrupted_user := (asm () -> (user_stack: uintptr, user_rip: uintptr, interrupted_user: bool) [#volatile] {
+		mov user_rip, [%rbp + 120]
+		mov %rax, [%rbp + 128]
+		and %rax, 3
+		test %rax, %rax
+		setne interrupted_user
+		mov user_stack, [%rbp + 144]
+	})()
+	timer_interrupt_body(user_stack, user_rip, interrupted_user)
 	write_msr(APIC_END_OF_INTERRUPT_REGISTER, 0)
 	interrupt_restore_everything()
 	iretq()
@@ -693,23 +702,36 @@ keyboard_interrupt_entry :: proc "naked" () -> ! {
 trap_interrupt_entry:: proc "naked" () -> ! {
 	interrupt_save_everything()
 	get_rip :: asm () -> (rip: rawptr) [#volatile] {
-		mov rip, [%rsp + 120]
+		mov rip, [%rbp + 120]
 	}
 	trap_interrupt_body(get_rip())
 	// interrupt_restore_everything()
 }
 
-ud_trap_interrupt_body :: proc "contextless" (rip: rawptr) -> ! {
-	kprint_exclusive("Executed invalid opcode at ", rip, "\n")
+ud_trap_interrupt_body :: proc "contextless" (rip: rawptr, cs, rflags: u64, stack_slot: uintptr) -> ! {
+	if (cs & 3) == 3 {
+		kprint_exclusive("Executed invalid opcode at ", rip, "\n",
+			"\tCS = ", cs, "\n",
+			"\tRFLAGS = ", rflags, "\n",
+			"\tuser RSP = ", stack_slot, "\n")
+	} else {
+		kprint_exclusive("Executed invalid opcode at ", rip, "\n",
+			"\tCS = ", cs, "\n",
+			"\tRFLAGS = ", rflags, "\n",
+			"\tno privilege-change RSP was saved\n")
+	}
 	hcf()
 }
 
 ud_trap_interrupt_entry :: proc "naked" () -> ! {
 	interrupt_save_everything()
-	get_rip :: asm () -> (rip: rawptr) [#volatile] {
-		mov rip, [%rsp + 120]
-	}
-	ud_trap_interrupt_body(get_rip())
+	rip, cs, rflags, stack_slot := (asm () -> (rip: rawptr, cs, rflags: u64, stack_slot: uintptr) [#volatile] {
+		mov rip, [%rbp + 120]
+		mov cs, [%rbp + 128]
+		mov rflags, [%rbp + 136]
+		mov stack_slot, [%rbp + 144]
+	})()
+	ud_trap_interrupt_body(rip, cs, rflags, stack_slot)
 	// interrupt_restore_everything()
 }
 
@@ -766,7 +788,7 @@ page_fault_interrupt_entry :: proc "naked" () -> ! {
 	})()
 	interrupt_save_everything()
 	error_code, fault_virtual_address := (asm () -> (error_code: u64, fault_virtual_address: rawptr) [#volatile, #preserve %rax]{
-		mov error_code, [%rsp + 128]
+		mov error_code, [%rbp + 128]
 		mov fault_virtual_address, %rax
 	})()
 	page_fault_interrupt_body(error_code, fault_virtual_address)
@@ -787,8 +809,8 @@ gp_interrupt_entry :: proc "naked" () -> ! {
 	})()
 	interrupt_save_everything()
 	error_code, faulting_rip := (asm () -> (error_code: u64, faulting_rip: rawptr) [#volatile, #preserve %rax]{
-		mov error_code, [%rsp + 128]
-		mov faulting_rip, [%rsp + 136]
+		mov error_code, [%rbp + 128]
+		mov faulting_rip, [%rbp + 136]
 	})()
 	general_protection_fault_interrupt_body(error_code, faulting_rip)
 	interrupt_restore_everything()
@@ -847,6 +869,13 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 	// busy_wait_for_n_million_cycles(1)
 	load_gdt(&interrupt_globals.gdt_descriptor)
 	cpu_index := get_cpu_index(local_apic_id)
+	write_msr(IA32_TSC_AUX_MSR, u64(u32(cpu_index)))
+	{
+		context = {
+			assertion_failure_proc = debug_proc_hcf
+		}
+		assert(get_cpu_index() == cpu_index)
+	}
 	load_task_register(u16(offset_of((GDT{}).tss) + 16 * uintptr(cpu_index)))
 	interrupt_globals.IDT_DESC.size = u16(size_of(interrupt_globals.IDT) - 1)
 	interrupt_globals.IDT_DESC.offset = rawptr(&interrupt_globals.IDT)
@@ -880,7 +909,7 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 	}
 	write_msr(IA32_STAR_MSR, transmute(u64)StarRegister{
 		syscall_selectors = u16(offset_of((GDT{}).code64)),
-		sysret_selectors = u16(offset_of((GDT{}).user_data64)) + 3,
+		sysret_selectors = u16(offset_of((GDT{}).data32)) + 3,
 	})
 	write_msr(IA32_LSTAR_MSR, transmute(u64)syscall_entry)
 	write_msr(IA32_SFMASK_MSR, transmute(u64)RFlags{
@@ -889,52 +918,94 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 		.alignment_check,
 		.trap,
 	})
-	usermode_flags := RFlags{
-		.reserved_must_be_1,
-		.interrupt,
-	}
 
 	// wait for the bootstrap core to finalize the kernel heap. Before this we don't have a dynamic allocator
-	for !intrinsics.atomic_load(&kernel_dynamic_allocator_initialized) {
+
+	for !intrinsics.atomic_load(&kallocator_globals.flags).page_allocator_initialized {
 		hlt()
 	}
-
-
-	// sysret pseudo-code
-	//  CS = *(gdt + (IA32_STAR_MSR.high & 0xfffc) + 16)
-	//  SS = *(gdt + (IA32_STAR_MSR.high & 0xfffc) + 8)
-	//  rip = rcx
-	//  rflags = r11
-	//  permissions = IA32_STAR_MSR.high & 0x03 (copied in (gdt + (IA32_STAR_MSR.high & 0xfffc) + 16)->privelege_level)
-	sysret_hatch :: asm (usermode_entry: rawptr, usermode_flags: u64) [#volatile,
-		#clobber memory,
-		#clobber %flags,
-		#clobber %rax,
-		#clobber %rbx,
-		#clobber %rcx,
-		#clobber %rdx,
-		#clobber %rsi,
-		#clobber %rdi,
-		#clobber %rsp,
-		#clobber %rbp,
-		#clobber %r8,
-		#clobber %r9,
-		#clobber %r10,
-		#clobber %r11,
-		#clobber %r12,
-		#clobber %r13,
-		#clobber %r14,
-		#clobber %r15,
-		usermode_entry = %rcx,
-		usermode_flags = %r11,
-	] {
-		cli // interrupts that fire while the stack point somewhere else will use the kernel stack, 
-		#byte 0x48 // sysretq
-		#byte 0x0F
-		#byte 0x07
+	if cpu_index != 1 {
+		for {
+			hlt()
+		}
 	}
+	context = {
+		allocator = kallocator_globals.kallocator
+	}
+
+	// we need to copy the root page table because other processes should not share the user's address space
+	new_page_table_root := new(PageMapLevel4)
+	mem.copy_non_overlapping(new_page_table_root, base_page_table_root, size_of(PageMapLevel4))
+	swap_page_table_root(new_page_table_root)
+	
+
+	// this is fucking stupid: I don't know if odin or the linker is to blame, but these are defined as addresses loaded into memory in .rodata.
+	// taking the address here SHOULD give me a pointer into rodata, but IT DOESNT! It gives me the actual value that is in memory there???
+	start_of_user_text := uintptr(&_usermode_text_section_start)
+	start_of_user_data := uintptr(&_usermode_data_section_start)
+	start_of_kernel_rodata := uintptr(&_rodata_section_start)
+	// we'll map the user's address space above 4GB where we're past all the MMIO stuff.
+	user_text_addr := uintptr(1)<<32
+	user_text_len := start_of_user_data - start_of_user_text
+	user_data_addr := user_text_addr + user_text_len
+	user_data_len := start_of_kernel_rodata - start_of_user_data
+	
+	for text_offset :uintptr= 0; text_offset < user_text_len; text_offset+=4096 {
+		new_physical_page, new_page_ok := alloc_single_page()
+		assert(new_page_ok)
+		new_page := user_text_addr + text_offset
+		page_entry, success, existed := insert_new_page(user_text_addr + text_offset, uintptr(new_physical_page), .WRITE_BACK, allow_user_access = true, allow_execute = true)
+		// now that this page exists in our tables, it should be fine to copy to it.
+		mem.copy_non_overlapping(rawptr(new_page), rawptr(start_of_user_text + text_offset), 4096)
+		page_entry.allow_write = false
+		page_entry.execute_disable = false
+		flush_tlb(rawptr(new_page))
+		assert(success)
+		assert(!existed)
+	}
+	
+	for data_offset :uintptr= 0; data_offset < user_data_len; data_offset+=4096 {
+		new_physical_page, new_page_ok := alloc_single_page()
+		assert(new_page_ok)
+		new_page := user_data_addr + data_offset
+		page_entry, success, existed := insert_new_page(user_data_addr + data_offset, uintptr(new_physical_page), .WRITE_BACK, allow_user_access = true, allow_execute = true)
+		assert(success)
+		assert(!existed)
+		// now that this page exists in our tables, it should be fine to copy to it.
+		mem.copy_non_overlapping(rawptr(new_page), rawptr(start_of_user_data + data_offset), 4096)
+		page_entry.execute_disable = true
+		flush_tlb(rawptr(new_page))
+	}
+	// let's give the user a 16K stack that can grow up to 1M.
+	user_stack_start := user_text_addr + user_text_len + user_data_len + (1<<20) - (1<<14)
+	user_stack_end := user_stack_start + (1<<14)
+	for stack_page := user_stack_start; stack_page < user_stack_end; stack_page += 4096 {
+		new_physical_page, new_page_ok := alloc_single_page()
+		assert(new_page_ok)
+		page_entry, success, existed := insert_new_page(stack_page, uintptr(new_physical_page), .WRITE_BACK, allow_user_access = true, allow_execute = true)
+		assert(success)
+		assert(!existed)
+		page_entry.execute_disable = true
+		flush_tlb(rawptr(stack_page))
+	}
+	mem.zero(rawptr(user_stack_start), (1<<14))
+
+	entry_point_offset := uintptr(rawptr(usermode_entry)) - start_of_user_text
+	command_page_physical, command_page_ok := alloc_single_page()
+	command_page_virtual := user_stack_end + 4096
+	assert(command_page_ok)
+	command_page_entry, success, existed := insert_new_page(command_page_virtual, uintptr(command_page_physical), .WRITE_BACK, allow_user_access = true, allow_execute = true)
+	assert(success)
+	assert(!existed)
+	command_page_entry.execute_disable = true
+	flush_tlb(rawptr(command_page_virtual))
+	mem.zero(rawptr(command_page_virtual), 4096)
+	interrupt_globals.per_core_info[get_cpu_index()].user_commandpage = command_page_virtual
+
+	kprint_exclusive("We're good to go, boys\n")
+
 	if cpu_index == 1 {
-		sysret_hatch(cast(rawptr)usermode_entry, transmute(u64)usermode_flags)
+		sysret_hatch(entry_point_offset + user_text_addr, transmute(u64)USERMODE_FLAGS, user_stack_end, command_page_virtual)
 	}
 	for {
 		hlt()
@@ -965,8 +1036,8 @@ get_cpu_index_from_apic_id :: proc "contextless" (local_apic_id: u32) -> int {
 }
 
 get_cpu_index_without_id :: proc "contextless" () -> int {
-	local_id := u32(read_msr(APIC_LOCAL_ID_REGISTER))
-	return get_cpu_index_from_apic_id(local_id)
+	timestamp, id := rdtscp()
+	return int(id)
 }
 
 ACPI_TimerMode :: enum u8 {
@@ -1036,4 +1107,13 @@ read_acpi_timer :: proc "contextless" () -> (timestamp: u32, success:bool) {
 		return in_dword(u16(interrupt_globals.fadt.pm_timer_block)), true
 	}
 
+}
+
+foreign {
+	@(link_name="_usermode_text_start_value")
+	_usermode_text_section_start: rawptr
+	@(link_name="_usermode_data_start_value")
+	_usermode_data_section_start: rawptr
+	@(link_name="_rodata_start_value")
+	_rodata_section_start: rawptr
 }

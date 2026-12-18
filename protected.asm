@@ -265,11 +265,11 @@ protected__start:
 	cli
 protected_start:
 
-	; enable PAE
 	mov edx, cr4
-	or edx, (1<<5)
-	; enable rdtsc at all privelege levels
-	and edx, ~4
+	; enable rdtsc at all privelege levels and turn off PCID
+	and edx, ~((1 << 2) | (1 << 17))
+	; enable PAE, SSE, and global tables 
+	or edx, (1 << 10) | (1 << 9) | (1 << 7) | (1 << 5)
 	mov cr4, edx
 
 	; set long mode enable (bit 8 of MSR 0xC0000080) and allow setting execute-disable (bit 11 of MSR 0xC0000080), and syscall_enable (bit 0)
@@ -577,12 +577,11 @@ protected_ap:
 	mov ss, ax
 	cli
 
-	; enable PAE
 	mov edx, cr4
-	or edx, (1<<5)
-	; enable rdtsc at all privelege levels and SSE instructions
-	and edx, ~4
-	or edx, 1536
+	; enable rdtsc at all privelege levels and turn off PCID
+	and edx, ~((1 << 2) | (1 << 17))
+	; enable PAE, SSE, and global tables 
+	or edx, (1 << 10) | (1 << 9) | (1 << 7) | (1 << 5)
 	mov cr4, edx
 
 	; set long mode enable (bit 8 of MSR 0xC0000080) and allow setting execute-disable (bit 11 of MSR 0xC0000080), and syscall_enable (bit 0)

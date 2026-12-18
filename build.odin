@@ -8,7 +8,7 @@ import "core:fmt"
 main :: proc() {
 	os.remove_all("kbuild")
 	os.make_directory("kbuild")
-	fmt.println(cpuid_15())
+	// fmt.println(cpuid_15())
 
 	// fmt.println(cpuid_01())
 	exec({

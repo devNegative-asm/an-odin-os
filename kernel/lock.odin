@@ -21,6 +21,10 @@ spin_lock_guard :: proc "contextless" (lock: ^Spinlock) {
 	spin_lock(lock)
 }
 
+spin_try_lock :: proc "contextless" (lock: ^Spinlock) -> bool {
+	old_value, swapped := intrinsics.atomic_compare_exchange_strong(lock, 0, 1)
+	return swapped
+}
 
 RecursiveSpinlock :: struct {
 	thread_id: u32,
