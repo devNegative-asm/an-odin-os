@@ -52,6 +52,13 @@ SECTIONS
     {
         *(.kheap .kheap.*)
     }
+    /* Area used for volatile MMIO */
+    . = 0x10000000 - 0x200000;
+    .volatile_super (NOLOAD) :
+    {
+        *(.volatile_super .volatile_super.*)
+    }
+    
 
     /DISCARD/ :
     {

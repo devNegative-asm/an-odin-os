@@ -199,7 +199,7 @@ syscall_body :: proc "contextless" (user_stack, user_rip: uintptr, entry_type: S
 					if valid_user_slice(string_data) {
 						// sata writes to physical addresses with DMA. faults won't throw a #PF as we would expect them to. pre-fault the destination
 						slice.zero(string_data)
-						sata_run(sector, string_data)
+						// sata_run(sector, string_data)
 						intrinsics.atomic_store_explicit(&cmd_write_target.header, success_header, .Release)
 					} else {
 						header.pending = false

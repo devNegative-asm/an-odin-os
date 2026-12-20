@@ -445,7 +445,7 @@ load_sectors_boot:
 	jnz ls_boot_halt
 	mov eax,   0x100000
 	cli
-	mov rsp, 0x10000000
+	mov rsp, 0x10000000 - 0x200000
 	call rax
 
 ls_boot_halt:

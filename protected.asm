@@ -505,7 +505,8 @@ page_map_lv_2:
 	dq (0x7C << 21) | 0x183
 	dq (0x7D << 21) | 0x183
 	dq (0x7E << 21) | 0x183
-	dq (0x7F << 21) | 0x183
+	; disable cache by setting bit 4. We will use this page for kernel-owned MMIO ranges.
+	dq (0x7F << 21) | 0x193
 	; 128 / 512 entries
 
 
@@ -659,11 +660,5 @@ found_my_apic:
 	jmp QWORD [entry_point_64_addr]
 
 
-
-
-
-
-
-
-
 times 0x8000-($-$$) db 0
+; 28000

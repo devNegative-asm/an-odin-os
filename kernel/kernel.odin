@@ -370,9 +370,10 @@ sink: rawptr
 @(rodata, private="file")
 _rodata_placeholder := 3
 
-// huge page for kernel-controlled MMIO mappings
-volatile_superpage: struct #align(1 << 21) {
-	pages: [512][4096]u8
+@(link_section=".volatile_super")
+volatile_superpage: struct #align(1 << 21) #raw_union {
+	pages: [512][4096]u8,
+	bytes: [2097152]u8,
 }
 #assert(align_of(type_of(volatile_superpage)) == size_of(volatile_superpage))
 
@@ -542,7 +543,7 @@ main :: proc "contextless" () {
 	cls({r = fill})
 	context.allocator = kallocator_globals.kallocator
 	kernel_default_context = context
-	sata_init()
+	// sata_init()
 	init_page_allocator(ram_memory_ranges[:])
 
 
