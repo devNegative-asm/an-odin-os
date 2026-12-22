@@ -60,25 +60,31 @@ main :: proc() {
 	if len(data) < (1<<20) {
 		exec({"truncate", "-s", "1M", "os.img"})
 	}
+	cmd: []string = {
+		"../qemu/qemu-11.1.4/build/qemu-system-x86_64",
+		"-machine", "q35,accel=kvm,kernel-irqchip=split",
+		"-device", "intel-iommu,intremap=on,eim=on",
+		"-cpu", "Broadwell,x2apic=on,hle=off,rtm=off,enforce",
+		"-drive", "file=os.img,format=raw,if=ide",
+		"-serial", "stdio",
+		"-m", "8G",
+		"-smp", "4,sockets=1,cores=2,threads=2",
+		"-d", "int,cpu_reset,guest_errors",
+		"-D", "qemu.log",
+		"-vga", "none",
+		"-device", "VGA,edid=on,xres=1920,yres=1080"
+	}
 	process, _ := os.process_start({
-		command = {
-			"../qemu/qemu-11.1.4/build/qemu-system-x86_64",
-			"-machine", "q35,accel=kvm,kernel-irqchip=split",
-			"-device", "intel-iommu,intremap=on,eim=on",
-			"-cpu", "Broadwell,x2apic=on,hle=off,rtm=off,enforce",
-			"-drive", "file=os.img,format=raw,if=ide",
-			"-serial", "stdio",
-			"-m", "8G",
-			"-smp", "4,sockets=1,cores=2,threads=2",
-			"-d", "int,cpu_reset,guest_errors",
-			"-D", "qemu.log",
-			"-vga", "std"
-		},
+		command = cmd,
 		stdin = os.stdin,
 		stdout = os.stdout,
 		stderr = os.stderr,
 	})
 	_, _ = os.process_wait(process)
+	for c in cmd {
+		fmt.printf("%s ", c)
+	}
+	fmt.println()
 }
 
 exec :: proc(cmd: []string) {

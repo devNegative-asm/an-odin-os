@@ -2,27 +2,108 @@ BITS 16
 BASE equ 0x20000
 ORG BASE
 
+EDID_SEG equ 0x1fe0
+MODEINFO_SEG equ 0x0fe0
+
 
 ; still in real mode
 _start:
-	; next up we're getting our linear framebuffer info and putting it into lower memory (0x500). We can examine these modes later in long mode if we want to
-	; but for the moment, it's best to run some heuristics and pick a "good enough" mode while we're still in real mode and can easily set the mode with BIOS.
-	; get VBE controller information
+	; Establish the real-mode data segments before using absolute low-memory addresses.
+	xor ax, ax
+	mov ds, ax
+	mov es, ax
+	mov byte cs:[edid_valid], 0
+
+	; Request a VBE 2.0+ controller information block.
+	mov di, 0x500
+	mov dword [di], 'VBE2'
+	mov ax, 0x4f00
+	int 10h
+	cmp ax, 0x004f
+	jne vbe_failed
+	xor ax, ax
+	mov ds, ax
+	mov es, ax
+	cmp dword [0x500], 'VESA'
+	jne vbe_failed
+	cmp word [0x504], 0x0200
+	jb vbe_failed
+	; Reject a null mode-list pointer before trying to enumerate it.
+	mov ax, [0x500 + 14]
+	mov dx, [0x500 + 16]
+	or ax, dx
+	jz vbe_failed
+
+	; Read the monitor's base EDID block through VBE/DDC.
+	; The capabilities query requires a null ES:DI pointer.
 	xor ax, ax
 	mov es, ax
-	mov di, 0x500
-	mov ah, 0x4f
-	mov DWORD [di], '2EBV'
+	xor di, di
+	mov ax, 0x4f15
+	xor bx, bx
+	xor cx, cx
+	xor dx, dx
 	int 10h
+	cmp ax, 0x004f
+	jne .edid_invalid
 
-	; get the mode list pointer
+	; Read EDID block zero into 1FE0:0000 (physical 0x1FE00).
+	mov ax, EDID_SEG
+	mov es, ax
+	xor di, di
+	mov ax, 0x4f15
+	mov bx, 0x0001
+	xor cx, cx
+	xor dx, dx
+	int 10h
+	cmp ax, 0x004f
+	jne .edid_invalid
+	mov ax, EDID_SEG
+	mov es, ax
+
+	; Check the EDID header, version, and 128-byte checksum.
+	xor si, si
+	cmp byte es:[si], 0
+	jne .edid_invalid
+	inc si
+	mov cx, 6
+.edid_ff:
+	cmp byte es:[si], 0xff
+	jne .edid_invalid
+	inc si
+	loop .edid_ff
+	cmp byte es:[si], 0
+	jne .edid_invalid
+	cmp byte es:[0x12], 1
+	jne .edid_invalid
+	xor ax, ax
+	xor si, si
+	mov cx, 128
+.edid_sum:
+	add al, es:[si]
+	inc si
+	loop .edid_sum
+	test al, al
+	jnz .edid_invalid
+	mov byte cs:[edid_valid], 1
+	jmp .edid_done
+.edid_invalid:
+	mov byte cs:[edid_valid], 0
+.edid_done:
+	; BIOS calls are not relied upon to preserve DS.
+	xor ax, ax
+	mov ds, ax
+
+	; Get the VBE mode-list pointer.
 	mov si, [0x500 + 14]
 	mov gs, [0x500 + 16]
-	mov ax, 0xfe0
+	; ModeInfoBlock slots occupy 0xFE00..0x1FDFF. The EDID buffer
+	; immediately follows that region at physical address 0x1FE00.
+	mov ax, MODEINFO_SEG
 	mov es, ax
 	xor di, di
 
-	; best mode and total pixel count
+	; Best mode and total pixel count.
 	xor bx, bx
 	mov byte cs:[best_planes], 0
 	mov byte cs:[best_8bit], 0
@@ -32,124 +113,238 @@ _start:
 	mov dword cs:[best_pixels], 0
 modes_loop:
 	mov cx, gs:[si]
-	add cx, 1
-	jz modes_loop_end
-	dec cx
-	mov ax, 0x4f01
-	int 10h
+	cmp cx, 0xffff
+	je modes_loop_end
+	call vbe_get_mode_info
 	cmp ax, 0x004f
 	jne modes_next
-	; require supported, graphics, and linear framebuffer
+	; Require supported, graphics, and linear framebuffer.
 	mov ax, es:[di]
 	and ax, 0x0099
 	cmp ax, 0x0099
 	jne modes_next
 	; Color component masks are meaningful for direct-color modes (model 6).
-	cmp byte [es:di + 0x1b], 6
+	cmp byte es:[di + 0x1b], 6
 	jne modes_next
+	call monitor_supports_mode
+	jnc modes_next
 
 	call consider_mode
 
 modes_next:
 	add si, 2
 	jnc modes_no_segment_wrap
-
 	mov ax, gs
 	add ax, 0x1000
 	mov gs, ax
-
 modes_no_segment_wrap:
+	; Each ModeInfoBlock is 256 bytes; the buffer holds at most 256 entries.
 	add di, 256
 	jnz modes_loop
 
 modes_loop_end:
-	; retrieve the selected mode's information block. If it's mode 0, we're fucked, but I honestly don't care.
-	; if every mode is some garbage from 1950, I don't even want to support that display.
-	; multi-plane or YUV support could be cool, but no. At least not until I get into real mode and can set up real drivers.
+	cmp word cs:[best_mode], 0
+	jne .mode_selected
+	call find_vga_fallback
+	cmp word cs:[best_mode], 0
+	je .mode_set_failed
+.mode_selected:
+	; Retrieve the selected mode's information block at 0000:0700.
 	mov cx, cs:[best_mode]
 	xor ax, ax
 	mov es, ax
 	mov di, 0x700
-	mov ax, 0x4f01
-	int 10h
+	call vbe_get_mode_info
+	cmp ax, 0x004f
+	jne .mode_set_failed
 
-	; set the selected mode with linear framebuffer enabled
-	mov bx, cx
+	; Set the selected mode with linear framebuffer enabled.
+	mov bx, cs:[best_mode]
+	and bx, 0x7fff
 	or bx, 0x4000
 	mov ax, 0x4f02
 	int 10h
-	; life is too short to spend time detecting errors
+	cmp ax, 0x004f
+	jne .mode_set_failed
 	jmp enable_protected
 
-; Compare by planes, 8-bit RGB, 32-bit padded RGB, pixel count, then layout.
-; pushad keeps every general register used by the enumeration loop intact.
+.mode_set_failed:
+	jmp modeset_halt
+vbe_failed:
+	jmp modeset_halt
+
+; VBE 4F01 wrapper. Preserve the enumeration state and return AX from the BIOS.
+vbe_get_mode_info:
+	pushad
+	push ds
+	push es
+	push fs
+	push gs
+	mov ax, 0x4f01
+	int 10h
+	mov word cs:[vbe_status], ax
+	pop gs
+	pop fs
+	pop es
+	pop ds
+	popad
+	mov ax, cs:[vbe_status]
+	ret
+
+; Compare by planes, valid 8-bit RGB components, padded 32-bit RGB,
+; pixel count, then channel byte layout.
 consider_mode:
 	pushad
-	; Candidate plane count and channel depth.
+	; Candidate plane count.
 	xor eax, eax
 	cmp byte es:[di + 0x18], 1
 	sete al
 	mov cs:[candidate_planes], al
-	mov byte cs:[candidate_8bit], 1
-	cmp byte es:[di + 0x1f], 8
-	jne .not_8bit
-	cmp byte es:[di + 0x21], 8
-	jne .not_8bit
-	cmp byte es:[di + 0x23], 8
-	jne .not_8bit
-	cmp byte es:[di + 0x19], 24
-	je .channels_start
-	cmp byte es:[di + 0x19], 32
-	jne .not_8bit
-	jmp .channels_start
-	.not_8bit:
 	mov byte cs:[candidate_8bit], 0
-	; Prefer 32-bit RGB plus padding, then 24-bit RGB.
-	.channels_start:
 	mov byte cs:[candidate_channels], 0
-	cmp byte cs:[candidate_8bit], 1
-	jne .channels_done
-	cmp byte es:[di + 0x19], 32
-	jne .check_rgb
-	mov byte cs:[candidate_channels], 2
-	jmp .channels_done
-	.check_rgb:
-	mov byte cs:[candidate_channels], 1
-	.channels_done:
-	; Prefer BGRX over RGBX; within either layout, prefer X at bit 24.
-	xor eax, eax
-	cmp byte cs:[candidate_channels], 2
-	jne .order_done
-	; Rank: BGRX, RGBX, BGR with X elsewhere, RGB with X elsewhere.
-	cmp byte es:[di + 0x20], 0
-	jne .check_bgr
-	cmp byte es:[di + 0x22], 8
-	jne .order_done
-	cmp byte es:[di + 0x24], 16
-	jne .order_done
-	; RGB with X elsewhere has score 0.
-	cmp byte es:[di + 0x25], 8
-	jne .order_done
-	cmp byte es:[di + 0x26], 24
-	jne .order_done
-	mov al, 2
-	jmp .order_done
-	.check_bgr:
-	cmp byte es:[di + 0x20], 16
-	jne .order_done
-	cmp byte es:[di + 0x22], 8
-	jne .order_done
-	cmp byte es:[di + 0x24], 0
-	jne .order_done
-	cmp byte es:[di + 0x25], 8
-	jne .order_done
-	mov al, 1
-	cmp byte es:[di + 0x26], 24
-	jne .order_done
-	mov al, 3
-	.order_done:
-	mov cs:[candidate_layout], al
+	mov byte cs:[candidate_layout], 0
 
+	; RGB components must each be 8 bits and occupy distinct byte positions.
+	cmp byte es:[di + 0x1f], 8
+	jne .color_done
+	cmp byte es:[di + 0x21], 8
+	jne .color_done
+	cmp byte es:[di + 0x23], 8
+	jne .color_done
+
+	cmp byte es:[di + 0x19], 24
+	je .rgb24
+	cmp byte es:[di + 0x19], 32
+	jne .color_done
+
+	; A 32-bit mode can use any permutation of the four byte positions.
+	; The reserved byte, when described, must occupy the remaining position.
+	mov al, es:[di + 0x20]
+	cmp al, 0
+	je .red32_position_ok
+	cmp al, 8
+	je .red32_position_ok
+	cmp al, 16
+	je .red32_position_ok
+	cmp al, 24
+	jne .color_done
+.red32_position_ok:
+	mov al, es:[di + 0x22]
+	cmp al, 0
+	je .green32_position_ok
+	cmp al, 8
+	je .green32_position_ok
+	cmp al, 16
+	je .green32_position_ok
+	cmp al, 24
+	jne .color_done
+.green32_position_ok:
+	mov al, es:[di + 0x24]
+	cmp al, 0
+	je .blue32_position_ok
+	cmp al, 8
+	je .blue32_position_ok
+	cmp al, 16
+	je .blue32_position_ok
+	cmp al, 24
+	jne .color_done
+.blue32_position_ok:
+	mov al, es:[di + 0x20]
+	cmp al, es:[di + 0x22]
+	je .color_done
+	cmp al, es:[di + 0x24]
+	je .color_done
+	mov al, es:[di + 0x22]
+	cmp al, es:[di + 0x24]
+	je .color_done
+
+	cmp byte es:[di + 0x25], 0
+	je .rgb32_without_padding
+	cmp byte es:[di + 0x25], 8
+	jne .color_done
+	mov al, es:[di + 0x26]
+	cmp al, 0
+	je .reserved32_position_ok
+	cmp al, 8
+	je .reserved32_position_ok
+	cmp al, 16
+	je .reserved32_position_ok
+	cmp al, 24
+	jne .color_done
+.reserved32_position_ok:
+	cmp al, es:[di + 0x20]
+	je .color_done
+	cmp al, es:[di + 0x22]
+	je .color_done
+	cmp al, es:[di + 0x24]
+	je .color_done
+	mov byte cs:[candidate_8bit], 1
+	mov byte cs:[candidate_channels], 2
+	; Default rank for other valid permutations; prefer BGRX, then RGBX.
+	mov byte cs:[candidate_layout], 1
+	cmp byte es:[di + 0x20], 16
+	jne .check_rgbx
+	cmp byte es:[di + 0x22], 8
+	jne .check_rgbx
+	cmp byte es:[di + 0x24], 0
+	jne .check_rgbx
+	cmp byte es:[di + 0x26], 24
+	jne .check_rgbx
+	mov byte cs:[candidate_layout], 3
+	jmp .color_done
+.check_rgbx:
+	cmp byte es:[di + 0x20], 0
+	jne .color_done
+	cmp byte es:[di + 0x22], 8
+	jne .color_done
+	cmp byte es:[di + 0x24], 16
+	jne .color_done
+	cmp byte es:[di + 0x26], 24
+	jne .color_done
+	mov byte cs:[candidate_layout], 2
+	jmp .color_done
+.rgb32_without_padding:
+	mov byte cs:[candidate_8bit], 1
+	jmp .color_done
+.rgb24:
+	; A packed 24-bit mode has only byte positions 0, 8, and 16.
+	mov al, es:[di + 0x20]
+	cmp al, 0
+	je .red24_position_ok
+	cmp al, 8
+	je .red24_position_ok
+	cmp al, 16
+	jne .color_done
+.red24_position_ok:
+	mov al, es:[di + 0x22]
+	cmp al, 0
+	je .green24_position_ok
+	cmp al, 8
+	je .green24_position_ok
+	cmp al, 16
+	jne .color_done
+.green24_position_ok:
+	mov al, es:[di + 0x24]
+	cmp al, 0
+	je .blue24_position_ok
+	cmp al, 8
+	je .blue24_position_ok
+	cmp al, 16
+	jne .color_done
+.blue24_position_ok:
+	mov al, es:[di + 0x20]
+	cmp al, es:[di + 0x22]
+	je .color_done
+	cmp al, es:[di + 0x24]
+	je .color_done
+	mov al, es:[di + 0x22]
+	cmp al, es:[di + 0x24]
+	je .color_done
+	cmp byte es:[di + 0x25], 0
+	jne .color_done
+	mov byte cs:[candidate_8bit], 1
+	mov byte cs:[candidate_channels], 1
+.color_done:
 	; Compare tuple fields in priority order.
 	mov al, cs:[candidate_planes]
 	cmp al, cs:[best_planes]
@@ -201,8 +396,234 @@ candidate_planes: db 0
 candidate_8bit: db 0
 candidate_channels: db 0
 candidate_layout: db 0
+edid_valid: db 0
+vbe_status: dw 0
+fallback_count: dw 0
+
+; CF is set when the current VBE mode resolution is listed in the base EDID block.
+; This deliberately matches resolution only; VBE ModeInfoBlock does not identify
+; the selected refresh rate or whether the monitor's matching DTD is interlaced.
+monitor_supports_mode:
+	push ax
+	push bx
+	push cx
+	push dx
+	push si
+	push di
+	push bp
+	push fs
+	cmp byte cs:[edid_valid], 1
+	jne .no
+	mov ax, EDID_SEG
+	mov fs, ax
+	mov bp, es:[di + 0x12]
+	mov bx, es:[di + 0x14]
+	; Established timings (resolution match; refresh is not represented by VBE).
+	mov si, established_modes
+	mov cx, 17
+.established_loop:
+	mov ax, cs:[si]
+	cmp ax, bp
+	jne .established_next
+	mov ax, cs:[si+2]
+	cmp ax, bx
+	jne .established_next
+	movzx di, byte cs:[si+4]
+	mov al, cs:[si+5]
+	test byte fs:[di], al
+	jnz .yes
+.established_next:
+	add si, 6
+	loop .established_loop
+	; Eight standard timings.
+	mov si, 0x26
+	mov cx, 8
+.standard_loop:
+	mov al, fs:[si]
+	mov ah, fs:[si+1]
+	cmp al, 0
+	je .standard_next
+	cmp ax, 0x0101
+	je .standard_next
+	movzx dx, al
+	add dx, 31
+	shl dx, 3
+	cmp dx, bp
+	jne .standard_next
+	mov dx, bp
+	shr ah, 6
+	cmp ah, 0
+	jne .ratio_43
+	; EDID revisions before 1.3 define aspect code 00 as square pixels.
+	cmp byte fs:[0x13], 3
+	jae .ratio_16_10
+	jmp .height_ready
+.ratio_16_10:
+	imul dx, 10
+	shr dx, 4
+	jmp .height_ready
+.ratio_43:
+	cmp ah, 1
+	jne .ratio_54
+	imul dx, 3
+	shr dx, 2
+	jmp .height_ready
+.ratio_54:
+	cmp ah, 2
+	jne .ratio_169
+	; 5:4 means height = width * 4 / 5.
+	push cx
+	mov ax, bp
+	shl ax, 2
+	xor dx, dx
+	mov cx, 5
+	div cx
+	mov dx, ax
+	pop cx
+	jmp .height_ready
+.ratio_169:
+	imul dx, 9
+	shr dx, 4
+.height_ready:
+	cmp dx, bx
+	je .yes
+.standard_next:
+	add si, 2
+	loop .standard_loop
+	; Four detailed timing descriptors in the base EDID block.
+	mov si, 0x36
+	mov cx, 4
+.detailed_loop:
+	cmp word fs:[si], 0
+	je .detailed_next
+	movzx eax, byte fs:[si+2]
+	movzx edx, byte fs:[si+4]
+	and edx, 0xf0
+	shl edx, 4
+	or eax, edx
+	cmp ax, bp
+	jne .detailed_next
+	movzx eax, byte fs:[si+5]
+	movzx edx, byte fs:[si+7]
+	and edx, 0xf0
+	shl edx, 4
+	or eax, edx
+	cmp ax, bx
+	je .yes
+.detailed_next:
+	add si, 18
+	loop .detailed_loop
+.no:
+	clc
+	jmp .done
+.yes:
+	stc
+.done:
+	pop fs
+	pop bp
+	pop di
+	pop si
+	pop dx
+	pop cx
+	pop bx
+	pop ax
+	ret
+
+; Width, height, EDID byte offset, flag mask.
+established_modes:
+	dw 720, 400
+	db 0x23, 0x80
+	dw 720, 400
+	db 0x23, 0x40
+	dw 640, 480
+	db 0x23, 0x20
+	dw 640, 480
+	db 0x23, 0x10
+	dw 640, 480
+	db 0x23, 0x08
+	dw 640, 480
+	db 0x23, 0x04
+	dw 800, 600
+	db 0x23, 0x02
+	dw 800, 600
+	db 0x23, 0x01
+	dw 800, 600
+	db 0x24, 0x80
+	dw 800, 600
+	db 0x24, 0x40
+	dw 832, 624
+	db 0x24, 0x20
+	dw 1024, 768
+	db 0x24, 0x10
+	dw 1024, 768
+	db 0x24, 0x08
+	dw 1024, 768
+	db 0x24, 0x04
+	dw 1024, 768
+	db 0x24, 0x02
+	dw 1280, 1024
+	db 0x24, 0x01
+	dw 1152, 870
+	db 0x25, 0x80
+
+; Select the deepest 640x480 direct-color graphics/LFB mode with one plane.
+find_vga_fallback:
+	pushad
+	mov si, [0x500 + 14]
+	mov gs, [0x500 + 16]
+	xor bp, bp
+	mov word cs:[fallback_count], 0
+	mov ax, MODEINFO_SEG
+	mov es, ax
+	xor di, di
+.loop:
+	cmp word cs:[fallback_count], 256
+	jae .done
+	inc word cs:[fallback_count]
+	mov cx, gs:[si]
+	cmp cx, 0xffff
+	je .done
+	call vbe_get_mode_info
+	cmp ax, 0x004f
+	jne .next
+	mov ax, es:[di]
+	and ax, 0x0099
+	cmp ax, 0x0099
+	jne .next
+	cmp byte es:[di+0x18], 1
+	jne .next
+	cmp byte es:[di+0x1b], 6
+	jne .next
+	cmp word es:[di+0x12], 640
+	jne .next
+	cmp word es:[di+0x14], 480
+	jne .next
+	cmp byte es:[di+0x19], 16
+	jb .next
+	movzx ax, byte es:[di+0x19]
+	cmp ax, bp
+	jbe .next
+	mov bp, ax
+	mov cs:[best_mode], cx
+.next:
+	add si, 2
+	jnc .loop
+	mov ax, gs
+	add ax, 0x1000
+	mov gs, ax
+	jmp .loop
+.done:
+	popad
+	ret
+
+modeset_halt:
+	cli
+.halt:
+	hlt
+	jmp .halt
 
 enable_protected:
+
 
 	; enable global descriptor table
 	cli

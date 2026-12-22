@@ -35,7 +35,7 @@ PciStatus :: bit_field u16 {
 	detected_parity_error: bool | 1,
 }
 
-FisType :: enum {
+FisType :: enum u8 {
 	REG_H2D	= 0x27,	// Register FIS - host to device
 	REG_D2H	= 0x34,	// Register FIS - device to host
 	DMA_ACT	= 0x39,	// DMA activate FIS - device to host
@@ -156,6 +156,15 @@ HBA_PortInterruptFlags :: bit_field u32 {
 	task_file_error_status: bool | 1,
 	cold_port_detect_status: bool | 1,
 }
+SataTaskFile :: bit_field u32 {
+	error: bool | 1,
+	cs: u8 | 2,
+	data_transfer_requested: bool | 1,
+	cs1: u8 | 3,
+	busy: bool | 1,
+	// fuck if I know what any specific error value means.
+	task_file_error: u8 | 8
+}
 HBA_Port :: struct {
 	clb: rawptr,		// 0x00, command list base address, 1K-byte aligned
 	/*clbu: u32,*/		// 0x04, command list base address upper 32 bits
@@ -165,7 +174,7 @@ HBA_Port :: struct {
 	ie: HBA_PortInterruptFlags,		// 0x14, interrupt enable
 	cmd: SataCommandAndStatus,		// 0x18, command and status
 	rsv0: u32,		// 0x1C, Reserved
-	tfd: u32,		// 0x20, task file data
+	tfd: SataTaskFile,		// 0x20, task file data
 	sig: SataSignature,		// 0x24, signature
 	ssts: SataStatus,		// 0x28, SATA status (SCR0:SStatus)
 	sctl: u32,		// 0x2C, SATA control (SCR2:SControl)
@@ -251,13 +260,13 @@ HBA_Memory :: struct {
 
 HBA_CommandHeader :: bit_field [32]u8 {
 	// DW0
-	cfl: u8 |5,		// Command FIS length in DWORDS, 2 ~ 16
-	a: u8 |1,		// ATAPI
-	w: u8 |1,		// Write, 1: H2D, 0: D2H
-	p: u8 |1,		// Prefetchable
-	r: u8 | 1,		// Reset
-	b: u8 | 1,		// BIST
-	c: u8 | 1,		// Clear busy upon R_OK
+	command_fis_length_in_dwords: u8 |5,		// Command FIS length in DWORDS, 2 ~ 16
+	a: bool | 1,		// ATAPI
+	w: bool | 1,		// Write, 1: H2D, 0: D2H
+	p: bool | 1,		// Prefetchable
+	r: bool | 1,		// Reset
+	b: bool | 1,		// BIST
+	c: bool | 1,		// Clear busy upon R_OK
 	rsv0: u8 | 1,		// Reserved
 	pmp: u8 | 4,		// Port multiplier port
 	prdtl: u16 | 16,		// Physical region descriptor table length in entries
@@ -274,33 +283,245 @@ HBA_CommandHeader :: bit_field [32]u8 {
 }
 
 HBA_PRDT_Entry :: struct {
-	dba: uintptr,
+	dba: rawptr,
 	// dbau: u32,
 	rsv: u32,
-	dbc: u32,
+	dbc: bit_field u32 {
+		data_byte_count_minus_one: u32 | 22,
+		reserved: uint | 9,
+		interrupt_on_completion: bool | 1,
+	},
 }
 
-HBA_CommandTable :: struct {
-	cfis: [64]u8,
+HBA_CommandTable :: struct #align(256) {
+	cfis: struct #raw_union {
+		bytes: [64]u8,
+		h2d: HostToDeviceCommandFis,
+	},
 	acmd: [16]u8,
 	rsv: [48]u8,
-	prdt: HBA_PRDT_Entry,
+	// this is technically a flexible array of up to 65535 entries
+	prdt: [8]HBA_PRDT_Entry,
 }
 
-FIS_Register_H2D :: struct {
-	fis_type, pmport, command, featurel: u8,
-	lba0, lba1, lba2, device: u8,
-	lba3, lba4, lba5, featureh: u8,
-	countl, counth, icc, control: u8,
-	rsv: [4]u8,
+// FIS_Register_H2D :: struct {
+// 	fis_type, pmport, command, featurel: u8,
+// 	lba0, lba1, lba2, device: u8,
+// 	lba3, lba4, lba5, featureh: u8,
+// 	countl, counth, icc, control: u8,
+// 	rsv: [4]u8,
+// }
+AtaCommand :: enum u8 {
+	NOP = 0,
+	CFA_REQUEST_EXTENDED_ERROR_CODE = 3,
+	RECALIBRATE0 = 0x10,
+	RECALIBRATE1,
+	GET_PHYSICAL_ELEMENT_STATUS,
+	RECALIBRATE3,
+	RECALIBRATE4,
+	RECALIBRATE5,
+	RECALIBRATE6,
+	RECALIBRATE7,
+	RECALIBRATE8,
+	RECALIBRATE9,
+	RECALIBRATEA,
+	RECALIBRATEB,
+	RECALIBRATEC,
+	RECALIBRATED,
+	RECALIBRATEE,
+	RECALIBRATEF,
+	READ_SECTORS,
+	READ_SECTORS_WITHOUT_RETRY,
+	READ_LONG,
+	READ_LONG_WITHOUT_RETRY,
+	READ_SECTORS_EXT,
+	READ_DMA_EXT,
+	READ_DMA_QUEUED_EXT,
+	READ_NATIVE_MAX_ADDRESS_EXT,
+
+	READ_MULTIPLE_EXT = 0x29,
+	READ_STREAM_DMA_EXT,
+	READ_STREAM_EXT,
+
+	READ_LOG_EXT = 0x2f,
+	WRITE_SECTORS,
+	WRITE_SECTORS_WITHOUT_RETRY,
+	WRITE_LONG,
+	WRITE_LONG_WITHOUT_RETRY,
+	WRITE_SECTORS_EXT,
+	WRITE_DMA_EXT,
+	WRITE_DMA_QUEUED_EXT,
+	SET_MAX_ADDRESS_EXT,
+	CFA_WRITE_SECTORS_WITHOUT_ERASE,
+	WRITE_MULTIPLE_EXT,
+	WRITE_STREAM_DMA_EXT,
+	WRITE_STREAM_EXT,
+	WRITE_VERIFY,
+	WRITE_DMA_FUA_EXT,
+	WRITE_DMA_QUEUED_FUA_EXT,
+	WRITE_LOG_EXT,
+	READ_VERIFY_SECTORS,
+	READ_VERIFY_SECTORS_WITHOUT_RETRY,
+	READ_VERIFY_SECTORS_EXT,
+
+	ZERO_EXT = 0x44,
+	WRITE_UNCORRECTABLE_EXT,
+	READ_LOG_DMA_EXT = 0x47,
+	ZAC_MANAGEMENT_IN = 0x4A,
+	FORMAT_TRACK = 0x50,
+	CONFIGURE_STREAM = 0x51,
+	WRITE_LOG_DMA_EXT = 0x57,
+
+	TRUSTED_NON_DATA = 0x5B,
+	TRUSTED_RECEIVE,
+	TRUSTED_RECEIVE_DMA,
+	TRUSTED_SEND,
+	TRUSTED_SEND_DMA,
+	READ_FPDMA_QUEUED,
+	WRITE_FPDMA_QUEUED,
+	NCQ_NON_DATA = 0x63,
+	SEND_FPDMA_QUEUED,
+	RECEIVE_FPDMA_QUEUED,
+
+	SEEK0 = 0x70,
+	SEEK1,
+	SEEK2,
+	SEEK3,
+	SEEK4,
+	SEEK5,
+	SEEK6,
+	SET_DATE_AND_TIME_EXT = 0x77,
+	ACCESSIBLE_MAX_ADDRESS_CONFIGURATION = 0x78,
+	SEEK9,
+	SEEKA,
+	SEEKB,
+	REMOVE_ELEMENT_AND_TRUNCATE,
+	RESTORE_ELEMENTS_AND_REBUILD,
+	REMOVE_ELEMENT_AND_MODIFY_ZONES,
+	SEEKF,
+	
+	CFA_TRANSLATE_SECTOR = 0x87,
+	EXECUTE_DEVICE_DIAGNOSTIC = 0x90,
+	INITIALIZE_DEVICE_PARAMETERS,
+	DOWNLOAD_MICROCODE,
+	DOWNLOAD_MICROCODE_DMA,
+	STANDBY_IMMEDIATE_FAKE,
+	IDLE_IMMEDIATE_FAKE,
+	MUTATE_EXT,
+	IDLE_FAKE,
+	CHECK_POWER_MODE_FAKE,
+	SLEEP_FAKE,
+
+	ZAC_MANAGEMENT_OUT = 0x9F,
+	PACKET,
+	IDENTIFY_PACKET_DEVICE,
+	SERVICE,
+
+	SMART = 0xB0,
+	DEVICE_CONFIGURATION_OVERLAY,
+	SET_SECTOR_CONFIGURATION_EXT,
+	SANITIZE_DEVICE = 0xB4,
+	NV_CACHE = 0xB6,
+	CFA_ERASE_SECTORS = 0xC0,
+	READ_MULTIPLE = 0xC4,
+	WRITE_MULTIPLE,
+	SET_MULTIPLE_MODE,
+	READ_DMA_QUEUED,
+	READ_DMA,
+	READ_DMA_WITHOUT_RETRY,
+	WRITE_DMA,
+	WRITE_DMA_WITHOUT_RETRY,
+	WRITE_DMA_QUEUED,
+	CFA_WRITE_MULTIPLE_WITHOUT_ERASE,
+	WRITE_MULTIPLE_FUA_EXT,
+
+	CHECK_MEDIA_CARD_TYPE = 0xD1,
+	GET_MEDIA_STATUS = 0xDA,
+	ACKNOWLEDGE_MEDIA_CHANGE = 0xDB,
+	BOOT_POST_BOOT = 0xDC,
+	BOOT_PRE_BOOT = 0xDD,
+	MEDIA_LOCK,
+	MEDIA_UNLOCK,
+	STANDBY_IMMEDIATE,
+	IDLE_IMMEDIATE,
+	STANDBY,
+	IDLE,
+	READ_BUFFER,
+	CHECK_POWER_MODE,
+	SLEEP,
+	FLUSH_CACHE,
+	WRITE_BUFFER,
+	READ_BUFFER_DMA,
+	FLUSH_CACHE_EXT,
+	WRITE_BUFFER_DMA,
+	IDENTIFY_DEVICE,
+	MEDIA_EJECT,
+	IDENTIFY_DEVICE_DMA,
+	SET_FEATURES,
+	SECURITY_SET_PASSWORD = 0xF1,
+	SECURITY_UNLOCK,
+	SECURITY_ERASE_PREPARE,
+	SECURITY_ERASE_UNIT,
+	SECURITY_FREEZE_LOCK,
+	SECURITY_DISABLE_PASSWORD,
+	READ_NATIVE_MAX_ADDRESS = 0xF8,
+	SET_MAX_ADDRESS,
 }
+#assert(u8(AtaCommand.READ_NATIVE_MAX_ADDRESS_EXT) == 0x27)
+#assert(u8(AtaCommand.READ_SECTORS_EXT) == 0x24)
+#assert(u8(AtaCommand.READ_DMA_EXT) == 0x25)
+#assert(u8(AtaCommand.WRITE_SECTORS_EXT) == 0x34)
+#assert(u8(AtaCommand.READ_VERIFY_SECTORS) == 0x40)
+#assert(u8(AtaCommand.READ_FPDMA_QUEUED) == 0x60)
+#assert(u8(AtaCommand.REMOVE_ELEMENT_AND_TRUNCATE) == 0x7C)
+#assert(u8(AtaCommand.SEEKF) == 0x7F)
+#assert(u8(AtaCommand.MUTATE_EXT) == 0x96)
+#assert(u8(AtaCommand.SLEEP_FAKE) == 0x99)
+#assert(u8(AtaCommand.SERVICE) == 0xA2)
+#assert(u8(AtaCommand.READ_DMA_WITHOUT_RETRY) == 0xC9)
+#assert(u8(AtaCommand.WRITE_DMA_QUEUED) == 0xCC)
+#assert(u8(AtaCommand.STANDBY_IMMEDIATE) == 0xE0)
+#assert(u8(AtaCommand.SLEEP) == 0xE6)
+#assert(u8(AtaCommand.WRITE_BUFFER_DMA) == 0xEB)
+#assert(u8(AtaCommand.SECURITY_DISABLE_PASSWORD) == 0xF6)
+
+HostToDeviceCommandFis :: struct {
+	fis_type: FisType,
+	using flags: bit_field u8 {
+		pmport: u8 | 4,
+		rsv0: u8 | 3,
+		command: bool | 1,
+	},
+	ata_command: AtaCommand,
+	featurel: u8,
+	lba0, lba1, lba2: u8,
+	device: bit_field u8 {
+		lba_highest_4_bits_or_chs_head_lowest_4_bits: u8 | 4,
+		// make this 0
+		device_select: u8 | 1,
+		// make this 0
+		reserved0: u8 | 1,
+		addressing_mode: enum u8 {CHS, LBA} | 1,
+		// make this 0
+		reserved1: u8 | 1,
+	},
+	lba3, lba4, lba5: u8,
+	featureh: u8,
+	count: u16,
+	icc: u8,
+	control: u8,
+	rsv1: u32,
+}
+
+#assert(size_of(HBA_CommandTable) == 256)
 
 Sata_State :: struct {
+	dma_lock: RecursiveSpinlock,
 	port: ^HBA_Port,
+	port_reset_required: bool,
 	command_list: []HBA_CommandHeader,
-	command_tables: rawptr,
+	command_tables: []HBA_CommandTable,
 	dma_buffer: []u8,
-	dma_buffer_size: int,
 	initialized: bool,
 }
 
@@ -311,7 +532,7 @@ SATA_COMMAND_TIMEOUT :: 10000000
 SATA_READ_DMA_EXT :: 0x25
 SATA_WRITE_DMA_EXT :: 0x35
 SATA_PXIS_TFES :: u32(1) << 30
-SATA_ATA_BUSY_DRQ :: 0x88
+
 CLEAR_PORT_INTERRUPT_STATUSES :: HBA_PortInterruptFlags{
 	device_to_host_register_fis = true,
 	pio_setup_fis = true,
@@ -351,25 +572,18 @@ sata_globals : struct {
 	sata_state: Sata_State,
 }
 
-AppLevelSataError :: enum {
-	OK,
-	INVALID_INPUT,
-	NO_SATA_DEVICE_INITIALIZED,
-	IO_ERROR,
-	TIMEOUT,
-}
-
 write_pci :: proc(addr: PciAddress, value: u32) {
 	out_dword(CONFIG_ADDRESS, transmute(u32)addr)
 	out_dword(CONFIG_DATA, value)
 }
 
-sata_init :: proc () {
+init_sata :: proc () {
 	_, sata_device_exists := sata_globals.sata_controller.(PciAddress)
 	if sata_device_exists do return
-	for device_number: u8 = 0; device_number < 32; device_number += 1 {
-		for bus_number: u16 = 0; bus_number < 256; bus_number += 1 {
-			for function: u8 = 0; function < 8; function += 1 {
+	for bus_number: u16 = 0; bus_number < 256; bus_number += 1 {
+		for device_number: u8 = 0; device_number < 32; device_number += 1 {
+			function_limit:u8 = 8
+			for function: u8 = 0; function < function_limit; function += 1 {
 				addr := PciAddress{
 					bus_number = bus_number,
 					device_number = device_number,
@@ -381,17 +595,21 @@ sata_init :: proc () {
 				if data == max(u32) do continue
 
 				header_offset_8 := transmute(PCIHeaderOffset8)data
+				addr.offset = 0xC
+				header_offset_c := transmute(PCIHeaderOffsetC)read_pci(addr)
+				header_type := header_offset_c.header_type & 0x7f
+				if header_offset_c.header_type & 0x80 != 0x80 {
+					// not multi-function
+					function_limit = 1
+				}
+				
 				// SATA controller with AHCI 1.0 interface
 				if header_offset_8.class_code == 1 && header_offset_8.subclass == 6 && header_offset_8.prog_if == 1 {
-					kprintfln_exclusive("pci at %d:%d:%d returned %v", device_number, bus_number, function, header_offset_8)
+					// we have found a usable sata device.
 				} else {
 					// there's other stuff like vga and ethernet, but we're not doing that yet.
 					continue
 				}
-				addr.offset = 0xC
-				header_offset_c := transmute(PCIHeaderOffsetC)read_pci(addr)
-				header_type := header_offset_c.header_type & 0x7f
-				kprintfln_exclusive("pci header type is %v", header_type)
 				// not supporting bridges yet.
 				if header_type != 0 do continue
 
@@ -405,7 +623,7 @@ sata_init :: proc () {
 				addr.offset = 0x24
 				bar5 := read_pci(addr)
 				if bar5 == 0xFFFFFFFF || (bar5 & 1) != 0 || bar5 == 0 do continue
-				kprintfln_exclusive("abar = %p", rawptr(uintptr(bar5)))
+				bar5 &= 0xFFFFFFF0
 				// I would map it as uncacheable, but bootstrap part 2 does this for me.
 				// identity_map_page(u64(bar5 >> 12), .UNCACHEABLE, false, true, false)
 				flush_tlb(rawptr(uintptr(u64(bar5 >> 12) << 12)))
@@ -413,10 +631,21 @@ sata_init :: proc () {
 
 				if abar.cap2.bios_handoff {
 					bohc := abar.bohc
-					bohc.smi_on_os_ownership_change_enable = true
 					bohc.os_owned_semaphore = true
 					intrinsics.atomic_store(&abar.bohc, bohc)
 					change_of_ownership_accepted: {
+						//wait for 25ms
+						ts0 := rdtsc()
+						for f32(rdtsc() - ts0) / f32(interrupt_globals.tsc_frequency) < 0.025 {
+							hlt()
+						}
+						bohc = intrinsics.atomic_load(&abar.bohc)
+						// we need to wait up to another 2 seconds
+						ts0 = rdtsc()
+						for f32(rdtsc() - ts0) / f32(interrupt_globals.tsc_frequency) < 2 && intrinsics.atomic_load(&abar.bohc).bios_busy {
+							hlt()
+						}
+
 						for spin in 0..<SATA_COMMAND_TIMEOUT {
 							bohc = intrinsics.atomic_load(&abar.bohc)
 							if !bohc.bios_owned_semaphore {
@@ -446,7 +675,6 @@ sata_init :: proc () {
 							port_number = pn
 							break
 						}
-						kprintfln_exclusive("signature = %v. cmd&status = %v", signature, port.cmd)
 					}
 					pi &= pi - 1
 				}
@@ -465,8 +693,8 @@ sata_init :: proc () {
 					}
 					continue
 				}
-				bit_field_set_then_poll(&port.cmd, "start", false, &port.cmd, "command_list_running", false)
-				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", false, &port.cmd, "fis_receive_running", false)
+				bit_field_set_then_poll(&port.cmd, "start", false, &port.cmd, "command_list_running", false) or_continue
+				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", false, &port.cmd, "fis_receive_running", false) or_continue
 				//Some bits in this system are write 1 to clear. the `is` bits are either read only, or write 1 to clear.
 				port.is = CLEAR_PORT_INTERRUPT_STATUSES
 				port.serr = transmute(SataError)u32(0xFFFFFFFF)
@@ -491,19 +719,15 @@ sata_init :: proc () {
 				port.clb = rawptr(base)
 				port.fb = rawptr(base + 0x400)
 				command_list := (cast([^]HBA_CommandHeader)base)[:abar.cap.NCS + 1]
-				command_tables := rawptr(base + SATA_COMMAND_TABLES_OFFSET)
+				command_tables := (cast([^]HBA_CommandTable)(base + SATA_COMMAND_TABLES_OFFSET))[:abar.cap.NCS + 1]
 				dma_buffer := (cast([^]u8)(base + SATA_DMA_BUFFER_OFFSET))[:0x4000 - SATA_DMA_BUFFER_OFFSET]
 				for &command, slot in command_list {
 					table_address := base + SATA_COMMAND_TABLES_OFFSET + uintptr(slot) * SATA_COMMAND_TABLE_STRIDE
 					command.ctba =table_address
 				}
 
-				port.cmd.fis_receive_enable = true
-				intrinsics.atomic_thread_fence(.Release)
-				if !sata_wait_port_bits(port, u32(1) << 14, u32(1) << 14) do continue
-				port.cmd.start = true
-				intrinsics.atomic_thread_fence(.Release)
-				if !sata_wait_port_bits(port, u32(1) << 15, u32(1) << 15) do continue
+				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", true, &port.cmd, "fis_receive_running", true) or_continue
+				bit_field_set_then_poll(&port.cmd, "start", true, &port.cmd, "command_list_running", true) or_continue
 
 				addr.offset = 0
 				sata_globals.sata_state = Sata_State{
@@ -511,11 +735,9 @@ sata_init :: proc () {
 					command_list = command_list,
 					command_tables = command_tables,
 					dma_buffer = dma_buffer,
-					dma_buffer_size = int(superpage_size) - SATA_DMA_BUFFER_OFFSET,
 					initialized = true,
 				}
 				sata_globals.sata_controller = addr
-				kprintfln_exclusive("initialized SATA port %d with %d command slots", port_number, len(command_list))
 				return
 			}
 		}
@@ -523,132 +745,160 @@ sata_init :: proc () {
 }
 
 
-sata_wait_port_bits :: proc(port: ^HBA_Port, mask, expected: u32) -> bool {
-	for spin: u32 = 0; spin < SATA_COMMAND_TIMEOUT; spin += 1 {
-		if (transmute(u32)port.cmd & mask) == expected do return true
-		pause()
-	}
-	return (transmute(u32)port.cmd & mask) == expected
+AppLevelSataError :: enum {
+	OK,
+	INVALID_INPUT,
+	NO_SATA_DEVICE_INITIALIZED,
+	SATA_SETUP_ERROR,
+	ALL_SLOTS_TAKEN,
+	IO_ERROR,
+	TIMEOUT,
+	RESTART_REQUIRED,
 }
-/*
-sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (success: AppLevelSataError) {
-	if len(data) % 512 != 0 do return .INVALID_INPUT
-	if uintptr(raw_data(data)) % 512 != 0 do return .INVALID_INPUT
-	if sector < 0 do return .INVALID_INPUT
-	if !sata_globals.sata_state.initialized do return .NO_SATA_DEVICE_INITIALIZED
-	if len(data) == 0 do return .OK
 
-	first_lba := u64(sector)
-	sector_count := u64(len(data) / 512)
-	max_lba := u64(1) << 48
-	if first_lba >= max_lba || sector_count > max_lba - first_lba do return .INVALID_INPUT
+sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (bytes_copied: int, success: AppLevelSataError) {
+	if len(data) & 0x1ff != 0 do return 0, .INVALID_INPUT
+	if sector < 0 do return 0, .INVALID_INPUT
+	if !sata_globals.sata_state.initialized do return 0, .NO_SATA_DEVICE_INITIALIZED
+	if len(data) == 0 do return 0, .OK
 
+
+	max_sector_count := u64(1) << 48
+	first_sector := u64(sector)
+	num_sectors := u64(len(data)) >> 9
+	last_sector := first_sector + num_sectors
+	if last_sector < first_sector do return 0, .INVALID_INPUT
+	if last_sector > max_sector_count do return 0, .INVALID_INPUT
+	if first_sector > max_sector_count do return 0, .INVALID_INPUT
 	state := &sata_globals.sata_state
 	port := state.port
-	dma_bytes_per_command := state.dma_buffer_size / 512 * 512
-	if dma_bytes_per_command < 512 do return .IO_ERROR
-	dma := cast([^]u8)state.dma_buffer
+	max_dma_bytes_per_command := u64(len(state.dma_buffer)) & transmute(u64)i64(-512)
+	max_dma_sectors_per_command := min(max_dma_bytes_per_command >> 9, u64(max(u16)))
 
-	transferred_bytes := 0
-	current_lba := first_lba
-	remaining_sectors := sector_count
-	for remaining_sectors > 0 {
-		chunk_sectors := u64(dma_bytes_per_command / 512)
-		if chunk_sectors > remaining_sectors do chunk_sectors = remaining_sectors
-		if chunk_sectors > 0xFFFF do chunk_sectors = 0xFFFF
-		chunk_bytes := int(chunk_sectors * 512)
 
-		if is_write {
-			copy(dma[:chunk_bytes], data[transferred_bytes:transferred_bytes+chunk_bytes])
-		}
+	if max_dma_sectors_per_command < 1 do return 0, .SATA_SETUP_ERROR
 
-		if !sata_wait_u32_mask(&port.tfd, SATA_ATA_BUSY_DRQ, 0) do return .TIMEOUT
-
-		occupied_slots := port.sact | port.ci
-		slot: u32
-		found_slot := false
-		for candidate: u32 = 0; candidate < state.command_slots; candidate += 1 {
-			mask := u32(1) << candidate
-			if occupied_slots & mask == 0 {
-				slot = candidate
-				found_slot = true
-				break
+	num_sectors_in_tranfer :u64= 0
+	defer if success == .TIMEOUT || success == .RESTART_REQUIRED {
+		recursive_spin_lock_guard(&sata_globals.sata_state.dma_lock)
+		sata_globals.sata_state.port_reset_required = true
+		// best effort attempt to restart the port. If it times out again, I think we give up?
+		if bit_field_set_then_poll(&port.cmd, "start", false, &port.cmd, "command_list_running", false) {
+			if bit_field_set_then_poll(&port.cmd, "fis_receive_enable", false, &port.cmd, "fis_receive_running", false) {
+				port.is = CLEAR_PORT_INTERRUPT_STATUSES
+				port.serr = transmute(SataError)u32(0xFFFFFFFF)
+				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", true, &port.cmd, "fis_receive_running", true)
+				bit_field_set_then_poll(&port.cmd, "start", true, &port.cmd, "command_list_running", true)
+				sata_globals.sata_state.port_reset_required = false
 			}
 		}
-		if !found_slot do return .IO_ERROR
-
-		command_table_address := uintptr(state.command_tables) + uintptr(slot) * SATA_COMMAND_TABLE_STRIDE
-		table := cast(^HBA_CommandTable)command_table_address
-		table^ = HBA_CommandTable{}
-
-		dma_address := uintptr(state.dma_buffer)
-		table.prdt.dba = u32(dma_address & 0xFFFFFFFF)
-		table.prdt.dbau = u32(u64(dma_address) >> 32)
-		table.prdt.dbc = u32(chunk_bytes - 1) | (u32(1) << 31)
-
-		header := &state.command_list[slot]
-		header^ = HBA_CommandHeader{}
-		header.cfl = 5
-		header.prdtl = 1
-		header.ctba = u32(command_table_address & 0xFFFFFFFF)
-		header.ctbau = u32(u64(command_table_address) >> 32)
-		if is_write do header.w = 1
-
-		fis := cast(^FIS_Register_H2D)rawptr(uintptr(table))
-		fis^ = FIS_Register_H2D{
-			fis_type = u8(FisType.REG_H2D),
-			pmport = 1 << 7,
-			command = SATA_READ_DMA_EXT,
-			device = 1 << 6,
-			lba0 = u8(current_lba),
-			lba1 = u8(current_lba >> 8),
-			lba2 = u8(current_lba >> 16),
-			lba3 = u8(current_lba >> 24),
-			lba4 = u8(current_lba >> 32),
-			lba5 = u8(current_lba >> 40),
-			countl = u8(chunk_sectors),
-			counth = u8(chunk_sectors >> 8),
-		}
-		if is_write do fis.command = SATA_WRITE_DMA_EXT
-
-		port.is = CLEAR_PORT_INTERRUPT_STATUSES
-		port.ci = u32(1) << slot
-
-		command_mask := u32(1) << slot
-		completed := false
-		for spin: u32 = 0; spin < SATA_COMMAND_TIMEOUT; spin += 1 {
-			if port.is.task_file_error_status do return .IO_ERROR
-			if port.ci & command_mask == 0 {
-				completed = true
-				break
-			}
-			pause()
-		}
-		if !completed do return .TIMEOUT
-		if port.is.task_file_error_status do return .IO_ERROR
-		if header.prdbc != u32(chunk_bytes) do return .IO_ERROR
-
-		if !is_write {
-			copy(data[transferred_bytes:transferred_bytes+chunk_bytes], dma[:chunk_bytes])
-		}
-
-		transferred_bytes += chunk_bytes
-		current_lba += chunk_sectors
-		remaining_sectors -= chunk_sectors
 	}
-
-	return .OK
+	for sector_index :u64= 0; sector_index < num_sectors; sector_index += num_sectors_in_tranfer {
+		already_copied := int(sector_index * 512)
+		num_sectors_in_tranfer = min(max_dma_sectors_per_command, num_sectors - sector_index)
+		num_bytes_in_transfer := num_sectors_in_tranfer << 9
+		sector := sector_index + first_sector
+		recursive_spin_lock_guard(&sata_globals.sata_state.dma_lock)
+		if sata_globals.sata_state.port_reset_required || !(port.cmd.start && port.cmd.fis_receive_running) {
+			return already_copied, .RESTART_REQUIRED
+		}
+		if is_write {
+			copy(state.dma_buffer[:num_bytes_in_transfer], data[sector_index << 9:])
+		}
+		taskfile_status := &port.tfd
+		wait_for_not_busy: {
+			for i in 0..<SATA_COMMAND_TIMEOUT {
+				task_file := intrinsics.atomic_load(&port.tfd)
+				if !(task_file.data_transfer_requested || task_file.busy) {
+					break wait_for_not_busy
+				}
+				pause()
+			}
+			return already_copied, .TIMEOUT
+		}
+		slot: u32
+		find_slot: {
+			for i in 0..<SATA_COMMAND_TIMEOUT {
+				SACT_CI_COMBINED :: struct {
+					sact: u32,
+					ci: u32,
+				}
+				combined := (cast(^SACT_CI_COMBINED)&port.sact)^
+				slots_already_in_use_or_requested := combined.ci | port.sact
+				// upcast to u64 so the upper bits are zeroed and we're guaranteed to find a 0 somewhere.
+				lowest_unallocated_slot := intrinsics.count_trailing_ones(u64(slots_already_in_use_or_requested))
+				if lowest_unallocated_slot >= u64(len(state.command_list)) {
+					pause()
+					continue
+				}
+				//TODO: mutex around each slot & use different DMA regions to increase paralellism
+				slot = u32(lowest_unallocated_slot)
+				break find_slot
+			}
+			return already_copied, .ALL_SLOTS_TAKEN
+		}
+		command_table := &state.command_tables[slot]
+		memfill_u8(command_table, 0, size_of(HBA_CommandTable))
+		command_table.prdt[0].dba = raw_data(state.dma_buffer)
+		command_table.prdt[0].dbc.data_byte_count_minus_one = u32(num_bytes_in_transfer - 1)
+		// CPU interrupts are disabled at the port level, but this allows it to set the interrupt flags.
+		command_table.prdt[0].dbc.interrupt_on_completion = true
+		header := &state.command_list[slot]
+		header^={}
+		// this is how many entries of the prdt[N] table we are using. Currently the max is 8, the max possible is 65535. but we are only using 1.
+		header.prdtl = 1
+		H2D_FIS_LEN :: size_of(HostToDeviceCommandFis) / 4
+		#assert(H2D_FIS_LEN == 5)
+		header.command_fis_length_in_dwords = H2D_FIS_LEN
+		header.ctba = uintptr(command_table)
+		header.w = is_write
+		lba_bytes := transmute([8]u8)sector // the top 2 bytes go unused. We already checked they are all 0s
+		command_table.cfis.h2d = HostToDeviceCommandFis {
+			fis_type = .REG_H2D,
+			command = true,
+			ata_command = is_write ? .WRITE_DMA_EXT : .READ_DMA_EXT,
+			lba0 = lba_bytes[0],
+			lba1 = lba_bytes[1],
+			lba2 = lba_bytes[2],
+			lba3 = lba_bytes[3],
+			lba4 = lba_bytes[4],
+			lba5 = lba_bytes[5],
+			count = u16(num_sectors_in_tranfer),
+			device = {
+				addressing_mode = .LBA,
+			}
+		}
+		port.is = CLEAR_PORT_INTERRUPT_STATUSES
+		mask := u32(1) << slot
+		port.ci = mask
+		command_completion: {
+			for i in 0..<SATA_COMMAND_TIMEOUT {
+				if port.ci & mask == 0 {
+					break command_completion
+				}
+				pause()
+			}
+			return already_copied, .TIMEOUT
+		}
+		if port.is.task_file_error_status {
+			port.is = CLEAR_PORT_INTERRUPT_STATUSES
+			return already_copied, .IO_ERROR
+		}
+		if !is_write {
+			copy(data[sector_index << 9:], state.dma_buffer[:num_bytes_in_transfer])
+		}
+	}
+	return len(data), .OK
 }
 
-sata_read :: proc(source_sector: int, destination_slice: []u8) -> (success: AppLevelSataError) {
+sata_read :: proc(source_sector: int, destination_slice: []u8) -> (bytes_written: int, success: AppLevelSataError) {
 	return sata_transfer(source_sector, destination_slice, false)
 }
 
-sata_write :: proc(destination_sector: int, source_slice: []u8) -> (success: AppLevelSataError) {
+sata_write :: proc(destination_sector: int, source_slice: []u8) -> (bytes_written: int, success: AppLevelSataError) {
 	return sata_transfer(destination_sector, source_slice, true)
 }
 
-*/
 bit_field_set_then_poll :: proc "contextless" (source: ^$T, $name: string, value: $V, dest: ^$U, $dest_name: string, expected: $E, preserve_mask:Maybe(T) = nil) -> (success: bool) where 
 	intrinsics.type_is_bit_field(T) && intrinsics.type_is_bit_field(U) &&
 	intrinsics.type_field_bit_offset(T, name) < 32 && intrinsics.type_field_bit_offset(U, dest_name) < 32 &&

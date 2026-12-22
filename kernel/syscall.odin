@@ -49,11 +49,16 @@ sysret_hatch :: asm (usermode_entry: uintptr, usermode_flags: u64, user_stack: u
 
 SysErrorCode :: enum u32 {
 	OK,
-	INVALID_RANGE,
-	INVALID_OPCODE,
 	LAUNCH_ERROR,
+	INVALID_OPCODE,
+	UNSUPPORTED,
+	INVALID_RANGE,
 	MISSING_PERMISSION,
-	UNSUPPORTED
+	HW_UNINITIALIZED,
+	KERNEL_MISCONFIGURED,
+	TIMEOUT,
+	EXTERNAL_ERROR,
+	RETRY,
 }
 SysOpcode :: enum u32 {
 	PRINT_STRING,
@@ -184,6 +189,15 @@ syscall_body :: proc "contextless" (user_stack, user_rip: uintptr, entry_type: S
 							pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j) + uintptr(x0) * 4)
 							memfill_u32(pixel, color, u64(w))
 						}
+					} else if vbe_mode.bits_per_pixel == 24 {
+						color := format_color(color, u32)
+						u24 :: struct { l,m,h: u8 }
+						v: u24 = (cast(^u24)&color)^
+						for j in y0..<y1 {
+							pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j))
+							line := slice.from_ptr(cast(^u24)pixel, int(vbe_mode.x_resolution))
+							slice.fill(line[x0:x1], v)
+						}
 					} else if vbe_mode.bits_per_pixel == 16 {
 						color := format_color(color, u16)
 						for j in y0..<y1 {
@@ -198,9 +212,35 @@ syscall_body :: proc "contextless" (user_stack, user_rip: uintptr, entry_type: S
 					string_data := (transmute([^]u8)command.data2)[:command.data3]
 					if valid_user_slice(string_data) {
 						// sata writes to physical addresses with DMA. faults won't throw a #PF as we would expect them to. pre-fault the destination
+						cmd_write_target.header.pending = false
+						intrinsics.atomic_thread_fence(.Release)
 						slice.zero(string_data)
-						// sata_run(sector, string_data)
-						intrinsics.atomic_store_explicit(&cmd_write_target.header, success_header, .Release)
+						kprintfln_exclusive("calling sata with read(%d, %p[:%d])", sector, raw_data(string_data), len(string_data))
+						read_bytes, sata_error := sata_read(sector, string_data)
+						header := cmd_write_target.header
+						header.complete = true
+						header.pending = false
+						kprintfln_exclusive("read sata results %v %v", read_bytes, sata_error)
+						switch sata_error {
+							case .OK:
+								header.status = .OK
+							case .INVALID_INPUT:
+								header.status = .INVALID_RANGE
+							case .NO_SATA_DEVICE_INITIALIZED:
+								header.status = .HW_UNINITIALIZED
+							case .SATA_SETUP_ERROR:
+								header.status = .KERNEL_MISCONFIGURED
+							case .ALL_SLOTS_TAKEN:
+								header.status = .TIMEOUT
+							case .TIMEOUT:
+								header.status = .TIMEOUT
+							case .IO_ERROR:
+								header.status = .EXTERNAL_ERROR
+							case .RESTART_REQUIRED:
+								header.status = .RETRY
+						}
+						cmd_write_target.data1 = u64(read_bytes)
+						intrinsics.atomic_store_explicit(&cmd_write_target.header, header, .Release)
 					} else {
 						header.pending = false
 						header.complete = true

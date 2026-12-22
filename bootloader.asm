@@ -58,26 +58,31 @@ boot_drive:
 	db 0
 
 dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
-dq 0
+
+times 446-($-$$) db 0
+
+; kernel boot stuff
+db 0x80
+db 0
+db 0
+db 0
+db 0xDA ; non-filesystem data
+db 0
+db 0
+db 0
+dd 1
+dd 65536
+; first data partition
+db 0x00
+db 0
+db 0
+db 0
+db 0x83 ; linux filesystem
+db 0
+db 0
+db 0
+dd 65540
+dd (1<<23)-65540
 
 times 510-($-$$) db 0
 dw 0xAA55

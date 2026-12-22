@@ -1,5 +1,6 @@
 package kernel
 
+import "core:slice"
 import "core:mem"
 import "base:runtime"
 import "base:intrinsics"
@@ -379,7 +380,7 @@ volatile_superpage: struct #align(1 << 21) #raw_union {
 
 @(export, link_name="kmain", link_section=".text.kmain")
 main :: proc "contextless" () {
-	// We start with 256 Mib mapped. The end of this will be our stack.
+
 	//enable SSE
 	(asm() [#volatile, #clobber memory, #clobber %rdx] {
 		// set bits in CR4 to enable SSE instructions
@@ -416,21 +417,28 @@ main :: proc "contextless" () {
 	temporaries_buffer, temporaries_buffer_ok := heap_reserve_static(8192,4096)
 	assert(temporaries_buffer_ok)
 	temp_buffer := (cast([^]u8)temporaries_buffer)[:8192]
-	// kprint(fmt.bprintfln(temp_buffer, "%#v", cpuid))
+	kprint(fmt.bprintfln(temp_buffer, "%#v", cpuid))
 	init_x2_apic(temp_buffer)
 
 	BIOS_PIXELS[5] = {color = BIOS_COLOR_WHITE, char = 'Y'}
 
 	#assert(offset_of(VBE_CONTROLLER_INFO, video_mode_ptr) == 14)
-	when false {
-		vbe_oem_string_ptr := cast(cstring)far_pointer_to_ptr(vbe_ptr.oem_string_ptr)
-		kprint_exclusive(vbe_oem_string_ptr, "\n", cast(rawptr)vbe_oem_string_ptr, "\n")
-		
-		video_mode_ptr := cast([^]i16)far_pointer_to_ptr(vbe_ptr.video_mode_ptr)
-		for (video_mode_ptr[0] != -1) {
-			kprint_exclusive("mode: ", rawptr(uintptr(video_mode_ptr[0])), " loc @ ", rawptr(video_mode_ptr), "\n")
-			video_mode_ptr = video_mode_ptr[1:]
-		}
+	video_mode_ids := cast([^]i16)far_pointer_to_ptr(vbe_ptr.video_mode_ptr)
+	mode_info_slots := cast([^]VBE_MODE_INFO_BLOCK)uintptr(0xFE00)
+	for mode_index in 0..<256 {
+		mode_id := video_mode_ids[mode_index]
+		if mode_id == -1 do break
+		mode_info := mode_info_slots[mode_index]
+		kprint_exclusive(
+			"VBE[", mode_index,
+			"] id=", u16(mode_id),
+			" attr=", mode_info.mode_attributes,
+			" resolution=", mode_info.x_resolution, "x", mode_info.y_resolution,
+			" bpp=", mode_info.bits_per_pixel,
+			" model=", mode_info.memory_model,
+			" fb=", rawptr(uintptr(mode_info.phys_base_pointer)),
+			"\n",
+		)
 	}
 
 	kprint_exclusive("selected mode = ", vbe_mode_info.bits_per_pixel, "bpp, ", vbe_mode_info.x_resolution, " x ", vbe_mode_info.y_resolution, " px\n")
@@ -543,7 +551,7 @@ main :: proc "contextless" () {
 	cls({r = fill})
 	context.allocator = kallocator_globals.kallocator
 	kernel_default_context = context
-	// sata_init()
+	init_sata()
 	init_page_allocator(ram_memory_ranges[:])
 
 
@@ -657,6 +665,17 @@ cls :: proc "contextless"(color: Color) {
 			pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j))
 			memfill_u32(pixel, color, u64(vbe_mode.x_resolution))
 		}
+	} else if vbe_mode.bits_per_pixel == 24 {
+		// it's fucking unaligned damn it. and u24 isn't a thing I can do
+		color := format_color(color, u32)
+		u24 :: struct { l,m,h: u8 }
+		v: u24 = (cast(^u24)&color)^
+		for j in 0..<u32(vbe_mode.y_resolution) {
+			pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j))
+			line := slice.from_ptr(cast(^u24)pixel, int(vbe_mode.x_resolution))
+			slice.fill(line, v)
+		}
+
 	} else if vbe_mode.bits_per_pixel == 16 {
 		color := format_color(color, u16)
 		for j in 0..<u32(vbe_mode.y_resolution) {

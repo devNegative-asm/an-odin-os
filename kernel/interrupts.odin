@@ -265,6 +265,7 @@ set_interrupt_gate :: proc "contextless" (vector: int, handler: proc "naked" () 
 
 PerCoreInfo :: struct {
 	user_commandpage: uintptr,
+	current_task: ^Task,	
 	in_syscall: bool
 }
 
@@ -1013,6 +1014,10 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 }
 
 rendezvous_with_other_cores :: proc "contextless" () {
+	// let's just set this up since we have the chance. Turn on MONITOR FSM
+	IA32_MISC_ENABLE :: 0x000001A0
+	write_msr(IA32_MISC_ENABLE, read_msr(IA32_MISC_ENABLE) | (1 << 18))
+
 	intrinsics.atomic_add(&interrupt_globals.core_count_rendezvous, 1)
 	for intrinsics.atomic_load(&interrupt_globals.core_count_rendezvous) < interrupt_globals.num_cpus {
 		pause()
