@@ -689,9 +689,13 @@ protected_start:
 	mov edx, cr4
 	; enable rdtsc at all privelege levels and turn off PCID
 	and edx, ~((1 << 2) | (1 << 17))
-	; enable PAE, SSE, and global tables 
-	or edx, (1 << 10) | (1 << 9) | (1 << 7) | (1 << 5)
+	; enable PAE, SSE, global tables, and OSXSAVE for AVX state management
+	or edx, (1 << 18) | (1 << 10) | (1 << 9) | (1 << 7) | (1 << 5)
 	mov cr4, edx
+	mov ecx, 0
+	mov eax, 7 ; enable x87, SSE, and AVX state in XCR0
+	mov edx, 0
+	xsetbv
 
 	; set long mode enable (bit 8 of MSR 0xC0000080) and allow setting execute-disable (bit 11 of MSR 0xC0000080), and syscall_enable (bit 0)
 	mov ecx, 0xC0000080
@@ -705,7 +709,9 @@ protected_start:
 
 	; enable paging
 	mov ecx, cr0
-	or ecx, (1 << 31) | (1 << 0)
+	; enable paging, MP/NE, and clear EM for AVX/SSE state
+	and ecx, ~(1 << 2)
+	or ecx, (1 << 31) | (1 << 5) | (1 << 1) | (1 << 0)
 	mov cr0, ecx
 
 	mov ax, 0x18
@@ -1002,9 +1008,13 @@ protected_ap:
 	mov edx, cr4
 	; enable rdtsc at all privelege levels and turn off PCID
 	and edx, ~((1 << 2) | (1 << 17))
-	; enable PAE, SSE, and global tables 
-	or edx, (1 << 10) | (1 << 9) | (1 << 7) | (1 << 5)
+	; enable PAE, SSE, global tables, and OSXSAVE for AVX state management
+	or edx, (1 << 18) | (1 << 10) | (1 << 9) | (1 << 7) | (1 << 5)
 	mov cr4, edx
+	mov ecx, 0
+	mov eax, 7 ; enable x87, SSE, and AVX state in XCR0
+	mov edx, 0
+	xsetbv
 
 	; set long mode enable (bit 8 of MSR 0xC0000080) and allow setting execute-disable (bit 11 of MSR 0xC0000080), and syscall_enable (bit 0)
 	mov ecx, 0xC0000080
@@ -1018,7 +1028,9 @@ protected_ap:
 
 	; enable paging
 	mov ecx, cr0
-	or ecx, (1 << 31) | (1 << 0)
+	; enable paging, MP/NE, and clear EM for AVX/SSE state
+	and ecx, ~(1 << 2)
+	or ecx, (1 << 31) | (1 << 5) | (1 << 1) | (1 << 0)
 	mov cr0, ecx
 
 	mov ax, 0x18

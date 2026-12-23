@@ -1,13 +1,50 @@
 #+feature dynamic-literals
 package my_os
 import "core:os"
+import "core:io"
 import "base:runtime"
 import "core:slice"
 import "core:fmt"
+import "core:odin/tokenizer"
+import "core:odin/ast"
+import "core:odin/parser"
 
 main :: proc() {
 	os.remove_all("kbuild")
 	os.make_directory("kbuild")
+	sources := os.read_directory_by_path("kernel", 0, context.allocator) or_else fmt.panicf("missing kernel dir")
+
+	kpckg := parser.collect_package("kernel") or_else fmt.panicf("parsing kernel")
+	
+	proc_info := os.open("kernel/proc_info.odin", {.Write, .Create}) or_else fmt.panicf("writing proc metadata")
+	os.write_string(proc_info, "package kernel\n")
+	os.write_string(proc_info, "KernelProcMetadata :: struct { address: rawptr, name:string }\n")
+	os.write_string(proc_info, "init_all_procs :: proc \"contextless\" () {\n")
+	os.write_string(proc_info, "\tall_procs = {\n")
+	count_procs := 0
+	for name, file in kpckg.files {
+		pars: parser.Parser
+		parser.parse_file(&pars, file) or_else fmt.panicf("could not parse file %s", name)
+		for decl in file.decls {
+			if value_decl, is_value_decl := decl.derived.(^ast.Value_Decl); is_value_decl {
+				if 1 == len(value_decl.names) && 1 == len(value_decl.values) {
+					name := value_decl.names[0]
+					value := value_decl.values[0]
+					if proc_literal, is_proc_literal := value.derived.(^ast.Proc_Lit); is_proc_literal {
+						if !proc_literal.type.generic {
+							count_procs += 1
+							decl_name := file.src[name.pos.offset:name.end.offset]
+							os.write_string(proc_info, fmt.aprintfln("\t\t{{address = rawptr(%s), name = \"%s\"},", decl_name, decl_name))
+						}
+					}
+				}
+			}
+		}
+	}
+	os.write_string(proc_info, "\t}\n")
+	os.write_string(proc_info, "}\n")
+	os.write_string(proc_info, fmt.aprintfln("all_procs: [%d]KernelProcMetadata", count_procs))
+	os.close(proc_info)
 	// fmt.println(cpuid_15())
 
 	// fmt.println(cpuid_01())
@@ -68,6 +105,7 @@ main :: proc() {
 		"-drive", "file=os.img,format=raw,if=ide",
 		"-serial", "stdio",
 		"-m", "8G",
+		"-no-reboot", "-no-shutdown",
 		"-smp", "4,sockets=1,cores=2,threads=2",
 		"-d", "int,cpu_reset,guest_errors",
 		"-D", "qemu.log",

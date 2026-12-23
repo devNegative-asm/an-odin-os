@@ -59,12 +59,47 @@ interrupt_save_everything :: asm() [#volatile, #clobber memory, #align_stack, #p
 	push %r14
 	push %r15
 	mov %rbp, %rsp
-	and %rsp, -16
+	sub %rsp, (32 * 16)
+	vmovups [%rsp+32*0x0], %ymm0
+	vmovups [%rsp+32*0x1], %ymm1
+	vmovups [%rsp+32*0x2], %ymm2
+	vmovups [%rsp+32*0x3], %ymm3
+	vmovups [%rsp+32*0x4], %ymm4
+	vmovups [%rsp+32*0x5], %ymm5
+	vmovups [%rsp+32*0x6], %ymm6
+	vmovups [%rsp+32*0x7], %ymm7
+	vmovups [%rsp+32*0x8], %ymm8
+	vmovups [%rsp+32*0x9], %ymm9
+	vmovups [%rsp+32*0xA], %ymm10
+	vmovups [%rsp+32*0xB], %ymm11
+	vmovups [%rsp+32*0xC], %ymm12
+	vmovups [%rsp+32*0xD], %ymm13
+	vmovups [%rsp+32*0xE], %ymm14
+	vmovups [%rsp+32*0xF], %ymm15
+	// if we want to store more here, we can, eg: fs, gs segment bases, x87 state or whatever
+	sub %rsp, 0x160
+
 }
 
-interrupt_restore_everything :: asm() [#volatile, #clobber memory, #preserve %rdi, #preserve %rbp] {
-	
-	#byte 0x48 #byte 0x89 #byte 0xec //mov rsp,rbp
+interrupt_restore_everything :: asm() [#volatile, #clobber memory, #preserve %rdi, #preserve %rbp, #preserve %rdx] {
+	#byte 0x48 #byte 0x81 #byte 0xc4 #byte 0x60 #byte 0x01 #byte 0x00 #byte 0x00 // add %rsp, 0x160
+	vmovups %ymm0, [%rsp+32*0x0]
+	vmovups %ymm1, [%rsp+32*0x1]
+	vmovups %ymm2, [%rsp+32*0x2]
+	vmovups %ymm3, [%rsp+32*0x3]
+	vmovups %ymm4, [%rsp+32*0x4]
+	vmovups %ymm5, [%rsp+32*0x5]
+	vmovups %ymm6, [%rsp+32*0x6]
+	vmovups %ymm7, [%rsp+32*0x7]
+	vmovups %ymm8, [%rsp+32*0x8]
+	vmovups %ymm9, [%rsp+32*0x9]
+	vmovups %ymm10, [%rsp+32*0xA]
+	vmovups %ymm11, [%rsp+32*0xB]
+	vmovups %ymm12, [%rsp+32*0xC]
+	vmovups %ymm13, [%rsp+32*0xD]
+	vmovups %ymm14, [%rsp+32*0xE]
+	vmovups %ymm15, [%rsp+32*0xF]
+	#byte 0x48 #byte 0x81 #byte 0xC4 #byte 0x00 #byte 0x02 #byte 0x00 #byte 0x00// add %rsp, (32 * 16)
 	pop %r15
 	pop %r14
 	pop %r13

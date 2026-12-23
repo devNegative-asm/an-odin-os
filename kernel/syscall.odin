@@ -111,7 +111,7 @@ syscall_entry :: proc "naked" () {
 		#byte 0x08
 	}
 	user_stack, user_rip := syscall_hatch()
-	syscall_body(user_stack, user_rip, .SYSCALL)
+	syscall_body(user_stack, user_rip)
 	pause()
 }
 
@@ -137,12 +137,11 @@ valid_user_slice_explicit :: proc(#any_int address: i64, #any_int length: i64) -
 	return length == 0 || (valid_user_address(address) && length > 0 && length < (1 << 48) && valid_user_address(i64(end_addr)) && !overflowed)
 }
 
-syscall_body :: proc "contextless" (user_stack, user_rip: uintptr, entry_type: SyscallEntryType) {
+syscall_body :: proc "contextless" (user_stack, user_rip: uintptr) {
 	my_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
 	if my_core_info.in_syscall do return
 	my_core_info.in_syscall = true
-	if entry_type == .SYSCALL do enable_interrupts()
-	command_page := cast(^SysCommandPage)my_core_info.user_commandpage
+	command_page := cast(^SysCommandPage)my_core_info.current_task.(^UserTask).user_commandpage
 	context = kernel_default_context
 	for &cmd_write_target in command_page.commands {
 		// copy here is mainly because we don't want command to be concurrently modified while we're reading it.
@@ -263,7 +262,7 @@ syscall_body :: proc "contextless" (user_stack, user_rip: uintptr, entry_type: S
 	}
 
 	my_core_info.in_syscall = false
-	if entry_type == .SYSCALL do sysret_hatch(user_rip, transmute(u64)USERMODE_FLAGS, user_stack, 0)
+	sysret_hatch(user_rip, transmute(u64)USERMODE_FLAGS, user_stack, 0)
 }
 
 @(link_section=".usermode_data")
@@ -315,7 +314,7 @@ syscall_exec :: asm() [#volatile,
 	#byte 0x05
 }
 @(link_section=".usermode_data")
-text := "hello, world!\n"
+usermode_test_string := "hello, world!\n"
 
 @(link_section=".usermode_text")
 usermode_code :: proc "contextless" () {
@@ -342,18 +341,26 @@ usermode_code :: proc "contextless" () {
 	syscall_exec()
 	/*
 
-	syscommands.commands[1].data1 = transmute(u64)raw_data(text)
-	syscommands.commands[1].data2 = transmute(u64)len(text)
-	intrinsics.atomic_store_explicit(&syscommands.commands[1].header, {
-		opcode = .PRINT_STRING,
-		complete = false,
-		pending = true,
-	}, .Release)
 	for !intrinsics.atomic_load(&syscommands.commands[1].header).complete {pause()}
 
 	syscommands.commands[0].data2 = transmute(u64)RectBoundsX{50, 600}
 	syscommands.commands[0].data3 = transmute(u64)RectBoundsY{50, 60}
 	*/
+	// periodically heartbeat
+	for {
+		syscommands.commands[0].data1 = transmute(u64)raw_data(usermode_test_string)
+		syscommands.commands[0].data2 = transmute(u64)len(usermode_test_string)
+		intrinsics.atomic_store_explicit(&syscommands.commands[0].header, {
+			opcode = .PRINT_STRING,
+			complete = false,
+			pending = true,
+		}, .Release)
+		now := rdtsc()
+		syscall_exec()
+		for rdtsc() < now + 15_000_000_000 {// approx 5 seconds
+			pause()
+		}
+	}
 
 	bad_addr := cast(^u8)uintptr(u16(sector[510]) << 8 | u16(sector[511]))
 	bad_addr^ = 1

@@ -85,13 +85,13 @@ init_page_allocator :: proc(ranges: []RamRange) {
 		page_base := range.min_addr >> 12
 		page_length := range.length >> 12
 
-		init_page_tree_free_range(&kallocator_globals._page_tree.root, page_base, page_base + page_length, 27)
+		_init_page_tree_free_range(&kallocator_globals._page_tree.root, page_base, page_base + page_length, 27)
 	}
 	kallocator_globals.page_allocator_initialized = true
 }
 
-@(private="file")
-scan_for_split_index :: proc(bits: ^[16]u64, index: uintptr) -> (split_index: int) {
+
+_scan_for_split_index :: proc(bits: ^[16]u64, index: uintptr) -> (split_index: int) {
 	for i :uintptr= 0; i < index; i += 1 {
 		index := i >> 5
 		mask_shift := 2*(i & 0x1f)
@@ -103,21 +103,19 @@ scan_for_split_index :: proc(bits: ^[16]u64, index: uintptr) -> (split_index: in
 	return
 }
 
-@(private="file")
-rec_free_tree :: proc(tree: ^$T) {
+_rec_free_tree :: proc(tree: ^$T) {
 	when T == PageRangeTreeLeaf {
 		free(tree)
 	} else {
 		for split in tree.splits {
-			rec_free_tree(split)
+			_rec_free_tree(split)
 		}
 		delete(tree.splits)
 		free(tree)
 	}
 }
 
-@(private="file")
-init_page_tree_free_range :: proc(root: ^$T, start, end: uintptr, shift: uintptr) {
+_init_page_tree_free_range :: proc(root: ^$T, start, end: uintptr, shift: uintptr) {
 	LEVEL_DOWN ::
 		PageRangeTreeL2 when T == PageRangeTreeL3 else
 		PageRangeTreeL1 when T == PageRangeTreeL2 else
@@ -136,15 +134,15 @@ init_page_tree_free_range :: proc(root: ^$T, start, end: uintptr, shift: uintptr
 			index := i >> 5
 			mask_shift := 2*(i & 0x1f)
 			was := (root.alloc_bits[index] >> mask_shift) & 0x03
-			dyn_index := scan_for_split_index(&root.alloc_bits, i)
+			dyn_index := _scan_for_split_index(&root.alloc_bits, i)
 			if was == 3 {
 				lower := new(LEVEL_DOWN)
 				lower.alloc_bits = 0xffffffffffffffff
 				root.alloc_bits[index] = (root.alloc_bits[index] & ~(0b11 << mask_shift)) | (0b01 << mask_shift)
 				inject_at(&root.splits, dyn_index, lower)
-				init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), end - (i << shift), shift - 9)
+				_init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), end - (i << shift), shift - 9)
 			} else if was == 1 {
-				init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), end - (i << shift), shift - 9)
+				_init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), end - (i << shift), shift - 9)
 			}
 			return
 		}
@@ -154,8 +152,8 @@ init_page_tree_free_range :: proc(root: ^$T, start, end: uintptr, shift: uintptr
 			mask_shift := 2*(i & 0x1f)
 			was := (root.alloc_bits[index] >> mask_shift) & 0x03
 			if was == 1 {
-				dyn_index := scan_for_split_index(&root.alloc_bits, i)
-				rec_free_tree(root.splits[dyn_index])
+				dyn_index := _scan_for_split_index(&root.alloc_bits, i)
+				_rec_free_tree(root.splits[dyn_index])
 				ordered_remove(&root.splits, dyn_index)
 			}
 			root.alloc_bits[index] &= ~(0b11 << mask_shift)
@@ -166,15 +164,15 @@ init_page_tree_free_range :: proc(root: ^$T, start, end: uintptr, shift: uintptr
 			index := i >> 5
 			mask_shift := 2*(i & 0x1f)
 			was := (root.alloc_bits[index] >> mask_shift) & 0x03
-			dyn_index := scan_for_split_index(&root.alloc_bits, i)
+			dyn_index := _scan_for_split_index(&root.alloc_bits, i)
 			if was == 3 {
 				lower := new(LEVEL_DOWN)
 				lower.alloc_bits = 0xffffffffffffffff
 				root.alloc_bits[index] = (root.alloc_bits[index] & ~(0b11 << mask_shift)) | (0b01 << mask_shift)
 				inject_at(&root.splits, dyn_index, lower)
-				init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), aligned_start - (i << shift), shift - 9)
+				_init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), aligned_start - (i << shift), shift - 9)
 			} else if was == 1 {
-				init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), aligned_start - (i << shift), shift - 9)
+				_init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), aligned_start - (i << shift), shift - 9)
 			}
 		}
 
@@ -183,15 +181,15 @@ init_page_tree_free_range :: proc(root: ^$T, start, end: uintptr, shift: uintptr
 			index := i >> 5
 			mask_shift := 2*(i & 0x1f)
 			was := (root.alloc_bits[index] >> mask_shift) & 0x03
-			dyn_index := scan_for_split_index(&root.alloc_bits, i)
+			dyn_index := _scan_for_split_index(&root.alloc_bits, i)
 			if was == 3 {
 				lower := new(LEVEL_DOWN)
 				lower.alloc_bits = 0xffffffffffffffff
 				root.alloc_bits[index] = (root.alloc_bits[index] & ~(0b11 << mask_shift)) | (0b01 << mask_shift)
 				inject_at(&root.splits, dyn_index, lower)
-				init_page_tree_free_range(root.splits[dyn_index], aligned_end - (i << shift), end - (i << shift), shift - 9)
+				_init_page_tree_free_range(root.splits[dyn_index], aligned_end - (i << shift), end - (i << shift), shift - 9)
 			} else if was == 1 {
-				init_page_tree_free_range(root.splits[dyn_index], aligned_end - (i << shift), end - (i << shift), shift - 9)
+				_init_page_tree_free_range(root.splits[dyn_index], aligned_end - (i << shift), end - (i << shift), shift - 9)
 			}
 		}
 	} else {
@@ -207,12 +205,11 @@ init_page_tree_free_range :: proc(root: ^$T, start, end: uintptr, shift: uintptr
 
 alloc_single_page :: proc() -> (page_base: rawptr, success: bool) {
 	spin_lock_guard(&kallocator_globals._page_tree.lock)
-	res, ok := alloc_page_rec(&kallocator_globals._page_tree.root, 27)
+	res, ok := _alloc_page_rec(&kallocator_globals._page_tree.root, 27)
 	return rawptr(res << 12), ok
 }
 
-@(private="file")
-alloc_page_rec :: proc(tree: ^$T, $shift: uintptr) -> (res: uintptr, success: bool) {
+_alloc_page_rec :: proc(tree: ^$T, $shift: uintptr) -> (res: uintptr, success: bool) {
 	LEVEL_DOWN ::
 		PageRangeTreeL2 when T == PageRangeTreeL3 else
 		PageRangeTreeL1 when T == PageRangeTreeL2 else
@@ -226,11 +223,11 @@ alloc_page_rec :: proc(tree: ^$T, $shift: uintptr) -> (res: uintptr, success: bo
 					lower := new(LEVEL_DOWN)
 					inject_at(&tree.splits, 0, lower)
 				}
-				sub, sub_ok := alloc_page_rec(tree.splits[0], shift - 9)
+				sub, sub_ok := _alloc_page_rec(tree.splits[0], shift - 9)
 				assert(sub_ok)
 				val := ((uintptr(index) * 32 + n / 2) << shift) + sub
 				if tree.splits[0].alloc_bits == 0xffffffffffffffff {
-					rec_free_tree(tree.splits[0])
+					_rec_free_tree(tree.splits[0])
 					ordered_remove(&tree.splits, 0)
 					bits |= (1 << n)
 				}
@@ -255,5 +252,5 @@ free_single_page :: proc(page_base: rawptr) {
 	base := uintptr(page_base)
 	assert(base % 0x1000 == 0)
 	spin_lock_guard(&kallocator_globals._page_tree.lock)
-	init_page_tree_free_range(&kallocator_globals._page_tree.root, base >> 12, (base >> 12) + 1, 27)
+	_init_page_tree_free_range(&kallocator_globals._page_tree.root, base >> 12, (base >> 12) + 1, 27)
 }

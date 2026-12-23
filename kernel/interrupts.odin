@@ -78,10 +78,29 @@ PS2_KEYBOARD_VECTOR :: 0x21
 SPURIOUS_VECTOR :: 0xff
 SELF_IPI_VECTOR :: 0xfe
 
-TRAP_VECTOR :: 3
-UD_TRAP_VECTOR :: 6
-PF_VECTOR :: 14
+DE_VECTOR :: 0
+DB_VECTOR :: 1
+NMI_VECTOR :: 2
+BP_VECTOR :: 3
+OF_VECTOR :: 4
+BR_VECTOR :: 5
+UD_VECTOR :: 6
+NM_VECTOR :: 7
+DF_VECTOR :: 8
+TS_VECTOR :: 10
+NP_VECTOR :: 11
+SS_VECTOR :: 12
 GP_VECTOR :: 13
+PF_VECTOR :: 14
+MF_VECTOR :: 16
+AC_VECTOR :: 17
+MC_VECTOR :: 18
+XM_VECTOR :: 19
+VE_VECTOR :: 20
+CP_VECTOR :: 21
+HV_VECTOR :: 28
+VC_VECTOR :: 29
+SX_VECTOR :: 30
 
 APIC_BASE_MSR :u32: 0x1B
 APIC_REGISTERS_BASE :u32: 0x800
@@ -264,8 +283,7 @@ set_interrupt_gate :: proc "contextless" (vector: int, handler: proc "naked" () 
 }
 
 PerCoreInfo :: struct {
-	user_commandpage: uintptr,
-	current_task: ^Task,	
+	current_task: Task,	
 	in_syscall: bool
 }
 
@@ -285,7 +303,8 @@ interrupt_globals : struct {
 	acpi_timer_frequency: int,
 	tsc_frequency: int,
 	apic_crystal_frequency: int,
-	initial_cpu_index: int
+	initial_cpu_index: int,
+	tss_descriptors: []TSS_DESCRIPTOR
 }
 
 init_x2_apic :: proc(temp_buffer: []u8) {
@@ -477,8 +496,8 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 	interrupt_globals.gdt.user_data64.privelege_level = 3
 	interrupt_globals.gdt.user_code64.privelege_level = 3
 
-	tss_descriptors := (cast([^]TSS_DESCRIPTOR)(uintptr(gdt_memory) + size_of(GDT)))[:interrupt_globals.num_cpus]
-	for &tss_descriptor in tss_descriptors {
+	interrupt_globals.tss_descriptors = (cast([^]TSS_DESCRIPTOR)(uintptr(gdt_memory) + size_of(GDT)))[:interrupt_globals.num_cpus]
+	for &tss_descriptor in interrupt_globals.tss_descriptors {
 		privilege_stack_memory, privilege_stack_ok := heap_reserve_static(INTERRUPT_STACK_SIZE, 16)
 		interrupt_stack_memory, interrupt_stack_ok := heap_reserve_static(INTERRUPT_STACK_SIZE, 16)
 		assert(privilege_stack_ok)
@@ -529,8 +548,32 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 		set_interrupt_gate(vector, unexpected_interrupt_entry, 0)
 	}
 	set_interrupt_gate(TIMER_VECTOR, timer_interrupt_entry, 0)
-	set_interrupt_gate(TRAP_VECTOR, trap_interrupt_entry, 0)
-	set_interrupt_gate(UD_TRAP_VECTOR, ud_trap_interrupt_entry, 0)
+
+	/*
+	*/
+	set_interrupt_gate(BP_VECTOR, trap_interrupt_entry, 0)
+	set_interrupt_gate(UD_VECTOR, ud_trap_interrupt_entry, 0)
+	set_interrupt_gate(DE_VECTOR, div_by_zero_interrupt_entry, 0)
+	set_interrupt_gate(DB_VECTOR, debug_interrupt_entry, 0)
+	set_interrupt_gate(NMI_VECTOR, nmi_interrupt_entry, 1)
+	set_interrupt_gate(OF_VECTOR, overflow_interrupt_entry, 0)
+	set_interrupt_gate(BR_VECTOR, bound_range_interrupt_entry, 0)
+	set_interrupt_gate(NM_VECTOR, nm_interrupt_entry, 0)
+	set_interrupt_gate(DF_VECTOR, df_interrupt_entry, 1)
+	set_interrupt_gate(TS_VECTOR, ts_interrupt_entry, 0)
+	set_interrupt_gate(NP_VECTOR, np_interrupt_entry, 0)
+	set_interrupt_gate(SS_VECTOR, ss_interrupt_entry, 0)
+	set_interrupt_gate(MF_VECTOR, mf_interrupt_entry, 0)
+	set_interrupt_gate(AC_VECTOR, ac_interrupt_entry, 0)
+	set_interrupt_gate(MC_VECTOR, mc_interrupt_entry, 0)
+	set_interrupt_gate(XM_VECTOR, xm_interrupt_entry, 0)
+	set_interrupt_gate(VE_VECTOR, ve_interrupt_entry, 0)
+	set_interrupt_gate(CP_VECTOR, cp_interrupt_entry, 0)
+	set_interrupt_gate(HV_VECTOR, hv_interrupt_entry, 0)
+	set_interrupt_gate(VC_VECTOR, vc_interrupt_entry, 0)
+	set_interrupt_gate(SX_VECTOR, sx_interrupt_entry, 0)
+
+	
 	set_interrupt_gate(PF_VECTOR, page_fault_interrupt_entry, 0)
 	set_interrupt_gate(GP_VECTOR, gp_interrupt_entry, 0)
 	set_interrupt_gate(PS2_KEYBOARD_VECTOR, keyboard_interrupt_entry, 0)
@@ -641,13 +684,23 @@ busy_wait_for_n_million_cycles :: proc "contextless" (#any_int millions: u64) {
 	}
 }
 
-timer_interrupt_body :: proc "contextless" (user_stack, user_rip: uintptr, interrupted_user: bool) {
+timer_interrupt_body :: proc "contextless" (user_stack, user_rip: uintptr, interrupted_user: bool, my_stack: uintptr) {
 	cpu_index := get_cpu_index()
 	if cpu_index == interrupt_globals.initial_cpu_index {
 		intrinsics.atomic_add(&interrupt_globals.timer_ticks, 1)
 		handle_mouse_kb_io()
-	} else {
-		if interrupted_user do syscall_body(0, 0, .INTERRUPT)
+	} else if interrupted_user {
+		context = kernel_default_context
+		//suspend me if my timer ran out?
+		cpu_index := get_cpu_index()
+		tss_descriptor := interrupt_globals.tss_descriptors[cpu_index]
+		tss :^TSS64 = auto_cast (uintptr(tss_descriptor.base_upper << 32) | uintptr(tss_descriptor.segment.base_high << 24) | uintptr(tss_descriptor.segment.base_address_low))
+		// this contains the register file and the stuff pushed onto the stack by iretq.
+		register_file := my_stack
+		register_file_end := uintptr(tss.rsp[0])
+		assert(register_file + 0x400 == register_file_end)
+		user_task_suspend(register_file)
+		
 	}
 }
 
@@ -673,7 +726,8 @@ self_ipi_interrupt_entry :: proc "naked" () -> ! {
 
 timer_interrupt_entry :: proc "naked" () -> ! {
 	interrupt_save_everything()
-	user_stack, user_rip, interrupted_user := (asm () -> (user_stack: uintptr, user_rip: uintptr, interrupted_user: bool) [#volatile] {
+	user_stack, user_rip, interrupted_user, my_stack := (asm () -> (user_stack: uintptr, user_rip: uintptr, interrupted_user: bool, my_stack: uintptr) [#volatile] {
+		mov my_stack, %rsp
 		mov user_rip, [%rbp + 120]
 		mov %rax, [%rbp + 128]
 		and %rax, 3
@@ -681,7 +735,7 @@ timer_interrupt_entry :: proc "naked" () -> ! {
 		setne interrupted_user
 		mov user_stack, [%rbp + 144]
 	})()
-	timer_interrupt_body(user_stack, user_rip, interrupted_user)
+	timer_interrupt_body(user_stack, user_rip, interrupted_user, my_stack)
 	write_msr(APIC_END_OF_INTERRUPT_REGISTER, 0)
 	interrupt_restore_everything()
 	iretq()
@@ -826,7 +880,13 @@ gp_interrupt_entry :: proc "naked" () -> ! {
 }
 
 general_protection_fault_interrupt_body :: proc "contextless" (error_code: u64, faulting_rip: rawptr) {
-	kprint_exclusive("#GP encountered. Error code ", error_code, " at addr ", faulting_rip, "\n")
+	faulting_rip_uintptr := uintptr(faulting_rip)
+	for procedure, index in all_procs {
+		if (index == len(all_procs) - 1) || (uintptr(procedure.address) <= faulting_rip_uintptr && faulting_rip_uintptr < uintptr(all_procs[index + 1].address)) {
+			kprint_exclusive("#GP encountered. Error code ", error_code, " at addr ", faulting_rip, ", probably in: ", procedure.name, "\n")
+			break
+		}
+	}
 	// I don't really know how to handle GP faults so, fuck it
 	hcf()
 
@@ -862,7 +922,10 @@ RFlags :: bit_set [enum {
 
 ap_cpu_entry_point :: proc "naked" () {
 	// in case you're wondering, this breaks horribly if we leave out #volatile
-	ap_cpu_start((asm () -> (rv: u32) [rv = %rax, #volatile] {})())
+	(asm () [#preserve %rax, #align_stack] {
+		mov %rdi, %rax
+		call ap_cpu_start
+	})()
 }
 
 ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
@@ -881,10 +944,13 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 	interrupt_globals.IDT_DESC.size = u16(size_of(interrupt_globals.IDT) - 1)
 	interrupt_globals.IDT_DESC.offset = rawptr(&interrupt_globals.IDT)
 	// before this load_idt instruction, faults go completely unhandled.
-	kprint_exclusive("I made it! ", local_apic_id, "\n")
+	kprint_exclusive("I made it?\n")
+	kprint_exclusive("#", local_apic_id, "\n")
+	
 	load_idt(&interrupt_globals.IDT_DESC)
+	kprint("loaded the idt\n")
 	rendezvous_with_other_cores()
-	kprint_exclusive("enabling interrupts\n")
+	kprint("enabling interrupts\n")
 	SPURIOUS_INTERRUPT_CONFIG :: bit_field u32 {
 		vector: u8 | 8,
 		apic_enabled: bool | 1,
@@ -926,18 +992,20 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 		hlt()
 	}
 	if cpu_index != 1 {
-		for {
-			hlt()
-		}
+		hcf()
+		// for {
+		// 	start_executing_task_queue(nil)
+		// }
 	}
 	context = {
-		allocator = kallocator_globals.kallocator
+		allocator = kallocator_globals.kallocator,
+		assertion_failure_proc = debug_proc_hcf
 	}
 
 	// we need to copy the root page table because other processes should not share the user's address space
 	new_page_table_root := new(PageMapLevel4)
 	mem.copy_non_overlapping(new_page_table_root, base_page_table_root, size_of(PageMapLevel4))
-	swap_page_table_root(new_page_table_root)
+	kernel_page_root := swap_page_table_root(new_page_table_root)
 	
 
 	// this is fucking stupid: I don't know if odin or the linker is to blame, but these are defined as addresses loaded into memory in .rodata.
@@ -1001,23 +1069,34 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 	command_page_entry.execute_disable = true
 	flush_tlb(rawptr(command_page_virtual))
 	mem.zero(rawptr(command_page_virtual), 4096)
-	interrupt_globals.per_core_info[get_cpu_index()].user_commandpage = command_page_virtual
-
+	new_task := new(UserTask)
+	new_task.user_commandpage = command_page_virtual
+	new_task.page_table_base = new_page_table_root
+	interrupt_globals.per_core_info[get_cpu_index()].current_task = new_task
 	kprint_exclusive("We're good to go, boys\n")
 
-	if cpu_index == 1 {
-		sysret_hatch(entry_point_offset + user_text_addr, transmute(u64)USERMODE_FLAGS, user_stack_end, command_page_virtual)
-	}
+	insert_kernel_task_into_queue(kernel_heartbeat, kernel_page_root)
+
+	sysret_hatch(entry_point_offset + user_text_addr, transmute(u64)USERMODE_FLAGS, user_stack_end, command_page_virtual)
+}
+
+kernel_heartbeat :: proc "contextless" () {
+	context = kernel_default_context
 	for {
-		hlt()
+		now := rdtsc()
+		kprintfln_exclusive("kernel heartbeat")
+		for rdtsc() < now + 15_000_000_000 {// approx 5 seconds
+			task_suspend()
+		}
 	}
 }
 
 rendezvous_with_other_cores :: proc "contextless" () {
 	// let's just set this up since we have the chance. Turn on MONITOR FSM
 	IA32_MISC_ENABLE :: 0x000001A0
+	kprint_exclusive("enabling misc\n")
 	write_msr(IA32_MISC_ENABLE, read_msr(IA32_MISC_ENABLE) | (1 << 18))
-
+	kprint_exclusive("now waiting\n")
 	intrinsics.atomic_add(&interrupt_globals.core_count_rendezvous, 1)
 	for intrinsics.atomic_load(&interrupt_globals.core_count_rendezvous) < interrupt_globals.num_cpus {
 		pause()
@@ -1121,4 +1200,196 @@ foreign {
 	_usermode_data_section_start: rawptr
 	@(link_name="_rodata_start_value")
 	_rodata_section_start: rawptr
+}
+
+//unexpected exceptions
+div_by_zero_interrupt_entry :: proc "naked" () -> ! {
+	div_by_zero_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #DE", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	div_by_zero_interrupt_body(error)
+}
+debug_interrupt_entry :: proc "naked" () -> ! {
+	debug_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #DB", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	debug_interrupt_body(error)
+}
+nmi_interrupt_entry :: proc "naked" () -> ! {
+	nmi_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #NMI", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	nmi_interrupt_body(error)
+}
+overflow_interrupt_entry :: proc "naked" () -> ! {
+	overflow_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #OF", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	overflow_interrupt_body(error)
+}
+bound_range_interrupt_entry :: proc "naked" () -> ! {
+	bound_range_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #BR", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	bound_range_interrupt_body(error)
+}
+nm_interrupt_entry :: proc "naked" () -> ! {
+	nm_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #NM", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	nm_interrupt_body(error)
+}
+df_interrupt_entry :: proc "naked" () -> ! {
+	df_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #DF", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		pop %rax
+	})()
+	df_interrupt_body(error)
+}
+ts_interrupt_entry :: proc "naked" () -> ! {
+	ts_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #TS", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		pop %rax
+	})()
+	ts_interrupt_body(error)
+}
+np_interrupt_entry :: proc "naked" () -> ! {
+	np_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #NP", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		pop %rax
+	})()
+	np_interrupt_body(error)
+}
+ss_interrupt_entry :: proc "naked" () -> ! {
+	ss_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #SS", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		pop %rax
+	})()
+	ss_interrupt_body(error)
+}
+mf_interrupt_entry :: proc "naked" () -> ! {
+	mf_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #MF", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	mf_interrupt_body(error)
+}
+ac_interrupt_entry :: proc "naked" () -> ! {
+	ac_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #AC", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		pop %rax
+	})()
+	ac_interrupt_body(error)
+}
+mc_interrupt_entry :: proc "naked" () -> ! {
+	mc_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #MC", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	mc_interrupt_body(error)
+}
+xm_interrupt_entry :: proc "naked" () -> ! {
+	xm_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #XM", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	xm_interrupt_body(error)
+}
+ve_interrupt_entry :: proc "naked" () -> ! {
+	ve_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #VE", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	ve_interrupt_body(error)
+}
+cp_interrupt_entry :: proc "naked" () -> ! {
+	cp_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #CP", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		pop %rax
+	})()
+	cp_interrupt_body(error)
+}
+hv_interrupt_entry :: proc "naked" () -> ! {
+	hv_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #HV", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		xor %rax, %rax
+	})()
+	hv_interrupt_body(error)
+}
+vc_interrupt_entry :: proc "naked" () -> ! {
+	vc_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #VC", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		pop %rax
+	})()
+	vc_interrupt_body(error)
+}
+sx_interrupt_entry :: proc "naked" () -> ! {
+	sx_interrupt_body :: proc "contextless" (error_code: u64) -> ! {
+		kprint("unexpected_exception: #SX", error_code)
+		hcf()
+	}
+	error := (asm() -> (error: u64) [error = %rax] {
+		pop %rax
+	})()
+	sx_interrupt_body(error)
 }

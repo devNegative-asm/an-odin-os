@@ -1,16 +1,27 @@
 package kernel
 
+import "core:mem"
 import "core:slice"
-Task :: struct {
+KernelTask :: struct {
 	stack_start: ^[4*4096]u8,
 	stack_pointer: u64,
 	base_pointer: u64,
 	page_table_base: ^PageMapLevel4,
 	stack_was_allocated: bool,
 }
+UserTask :: struct {
+	interrupt_stack: [1024]u8,
+	page_table_base: ^PageMapLevel4,
+	user_commandpage: uintptr,
+}
+Task :: union {
+	^KernelTask,
+	^UserTask,
+}
+
 MAX_TASK_COUNT :: 4096
 TaskQueue :: struct {
-	tasks: [MAX_TASK_COUNT]^Task,
+	tasks: [MAX_TASK_COUNT]Task,
 	// tasks in flight = (ring_task_write_index - ring_task_read_index + 4096) % 4096
 	ring_task_write_index: u32,
 	ring_task_read_index: u32,
@@ -21,63 +32,134 @@ task_globals : struct {
 	task_queue: TaskQueue
 }
 
-@(export)
 task_suspend :: #force_no_inline proc "preserve/none" () {
 	// I would prefer not to save the base pointer, but preserve/none EXPLICITLY says to preserve rbp.
 	// We've found the one element of the empty set, and its name is rbp.
-	task_suspend_inner((asm () -> (stack_ptr: u64, base_ptr: u64) [#volatile, stack_ptr = %rsp, base_ptr = %rbp] {})())
+	(asm() [#preserve %rbp, #align_stack] {
+		// since we put #align_stack and this proc isn't naked, it did an empty push. We want rsp + 8
+		lea %rdi, [%rsp + 8]
+		mov %rsi, %rbp
+		call task_suspend_inner	
+	})()
+}
+
+pivot_task :: proc () -> (pivoted: bool) {
+	per_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
+	current_task := per_core_info.current_task
+	write_index := task_globals.task_queue.ring_task_write_index
+	assert(task_globals.task_queue.tasks[write_index] == nil)
+	read_index := task_globals.task_queue.ring_task_read_index
+	if write_index == read_index {
+		return false
+	}
+	task_globals.task_queue.tasks[write_index] = current_task
+	per_core_info.current_task = task_globals.task_queue.tasks[read_index]
+	task_globals.task_queue.tasks[read_index] = nil
+	new_read_index := (read_index + 1) % MAX_TASK_COUNT
+	new_write_index := (write_index + 1) % MAX_TASK_COUNT
+	task_globals.task_queue.ring_task_read_index = new_read_index
+	task_globals.task_queue.ring_task_write_index = new_write_index
+	return true
 }
 
 task_suspend_inner :: #force_no_inline proc "contextless" (stack_ptr: u64, base_ptr: u64) {
 	context = kernel_default_context
-	per_core_info := interrupt_globals.per_core_info[get_cpu_index()]
 	disable_interrupts()
-	current_task := per_core_info.current_task
-	assert(current_task != nil)
-	per_core_info.current_task.stack_pointer = stack_ptr
-	per_core_info.current_task.base_pointer = base_ptr
+	per_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
+	current_kernel_task := per_core_info.current_task
+	current_task := current_kernel_task.(^KernelTask)
+	current_task.stack_pointer = stack_ptr
+	current_task.base_pointer = base_ptr
 	// atomically reserve a spot for myself on the task queue, and take the next task instead.
 	// if my task is the only one (0 tasks in the queue) return since we have nothing better to do.
+	spin_lock(&task_globals.task_queue.mutex)
+	if !pivot_task() {
+		// nothing in the queue
+		spin_unlock(&task_globals.task_queue.mutex)
+		enable_interrupts()
+		return
+	}
+	switch next_task in per_core_info.current_task {
+		case ^KernelTask:
+			swap_page_table_root(next_task.page_table_base)
+			// we can't unlock the mutex or enable interrupts until after we're on the other stack.
+			// This asm template says it diverges, but practically speaking, it looks like a return from `task_suspend` on the other task.
+			(asm(mutex: ^Spinlock, new_stack: u64, new_base: u64) -> ! [#volatile, new_stack = %rsp, mutex = %rax, new_base = %rbp] {
+				mov [%rax]:u64, 0
+				sti;
+				ret
+			})(&task_globals.task_queue.mutex, next_task.stack_pointer, next_task.base_pointer)
+		case ^UserTask:
+			// returning to a suspended user task will re-enable interrupts on its own, so I don't need to do that. I still need to move to the other stack before I can release the mutex though.
+			swap_page_table_root(next_task.page_table_base)
+			// these are all asm templates, so there's no stack shananigans happening here. rbp doesn't need restoring because interrupt_restore_everything restores it.
+			(asm(mutex: ^Spinlock, new_stack: rawptr) [#volatile, new_stack = %rsp, mutex = %rax] {
+				mov [%rax]:u64, 0
+			})(&task_globals.task_queue.mutex, &next_task.interrupt_stack)
+			interrupt_restore_everything()
+			iretq()
+		case nil:
+			spin_unlock(&task_globals.task_queue.mutex)
+			debug_proc_hcf("task_suspend", "dequeued a nil task", #location())
+		case:
+			spin_unlock(&task_globals.task_queue.mutex)
+			debug_proc_hcf("task_suspend", "invalid task tag", #location())
+	}
+}
+
+user_task_suspend :: #force_no_inline proc "contextless" (stack_base: uintptr) {
+	// interrupts are already disabled. No need to disable them here. returning goes back to iretq which will re-enable interrupts on its own.
+	context = kernel_default_context
+	per_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
+	current_user_task := per_core_info.current_task
+	current_task := current_user_task.(^UserTask)
+	mem.copy_non_overlapping(&current_task.interrupt_stack, rawptr(stack_base), size_of(current_task.interrupt_stack))
 	spin_lock(&task_globals.task_queue.mutex)
 
 	write_index := task_globals.task_queue.ring_task_write_index
 	read_index := task_globals.task_queue.ring_task_read_index
 
 	// nothing in the queue
-	if write_index == read_index {
+	if !pivot_task() {
 		spin_unlock(&task_globals.task_queue.mutex)
-		enable_interrupts()
 		return
 	}
+	// a timer interrupt brought me here. I need to re-enable that timer. interrupts are still disabled, so there's no risk of it immediately firing.
+	write_msr(APIC_END_OF_INTERRUPT_REGISTER, 0)
+	switch next_task in per_core_info.current_task {
+		case ^KernelTask:
+			swap_page_table_root(next_task.page_table_base)
+			// we can't unlock the mutex or enable interrupts until after we're on the other stack.
+			// This asm template says it diverges, but practically speaking, it looks like a return from `task_suspend` on the other task.
+			(asm(mutex: ^Spinlock, new_stack: u64, new_base: u64) -> ! [#volatile, new_stack = %rsp, mutex = %rax, new_base = %rbp] {
+				mov [%rax]:u64, 0
+				sti;
+				ret
+			})(&task_globals.task_queue.mutex, next_task.stack_pointer, next_task.base_pointer)
+		case ^UserTask:
+			// returning to a suspended user task will re-enable interrupts on its own, so I don't need to do that. I still need to move to the other stack before I can release the mutex though.
+			swap_page_table_root(next_task.page_table_base)
+			// these are all asm templates, so there's no stack shananigans happening here. rbp doesn't need restoring because interrupt_restore_everything restores it.
+			(asm(mutex: ^Spinlock, new_stack: rawptr) [#volatile, new_stack = %rsp, mutex = %rax] {
+				mov [%rax]:u64, 0
+			})(&task_globals.task_queue.mutex, &next_task.interrupt_stack)
+			interrupt_restore_everything()
+			iretq()
+		case nil:
+			spin_unlock(&task_globals.task_queue.mutex)
+			debug_proc_hcf("task_suspend", "dequeued a nil task", #location())
+		case: 
+			spin_unlock(&task_globals.task_queue.mutex)
+			debug_proc_hcf("task_suspend", "invalid task tag", #location())
+	}
 
-	assert(task_globals.task_queue.tasks[write_index] == nil)
-	// take the next task out of the queue
-	next_task := task_globals.task_queue.tasks[read_index]
-	assert(next_task != nil)
-	// put this one (suspended) into the queue
-	task_globals.task_queue.tasks[write_index] = current_task
-	task_globals.task_queue.tasks[read_index] = nil
-	per_core_info.current_task = next_task
-	new_read_index := (read_index + 1) % MAX_TASK_COUNT
-	new_write_index := (write_index + 1) % MAX_TASK_COUNT
-	task_globals.task_queue.ring_task_read_index = new_read_index
-	task_globals.task_queue.ring_task_write_index = new_write_index
-	swap_page_table_root(next_task.page_table_base)
-	// we can't unlock the mutex or enable interrupts until after we're on the other stack.
-	// This asm template says it diverges, but practically speaking, it looks like a return from `task_suspend` on the other task.
-	(asm(mutex: ^Spinlock, new_stack: u64, new_base: u64) -> ! [#volatile, new_stack = %rsp, mutex = %rax, new_base = %rbp] {
-		mov [%rax]:u64, 0
-		sti;
-		ret
-	})(&task_globals.task_queue.mutex, next_task.stack_pointer, next_task.base_pointer)
 }
 
-@(export)
-insert_task_into_queue :: proc(
+insert_kernel_task_into_queue :: proc(
 	entry_point: proc "contextless" (),
 	page_table_root: ^PageMapLevel4,
 ) -> (success: bool) {
-	new_task, task_alloc_error := new(Task)
+	new_task, task_alloc_error := new(KernelTask)
 	defer if !success {
 		free(new_task)
 	}
@@ -117,17 +199,16 @@ insert_task_into_queue :: proc(
 	return true
 }
 
-@(export)
-start_executing_task_queue_entry_bounce :: proc "naked" () {
+start_executing_task_queue_entry_bounce :: proc "naked" () -> ! {
 	// oops the stack isn't aligned.
 	(asm () [#align_stack, #volatile] {sub %rsp, 8})()
 	// if our stack was allocated (which it should be), we need to preserve its pointer so it can be freed.
 	per_core_info := &interrupt_globals.per_core_info[#force_inline get_cpu_index()]
-	task_stack := rawptr(per_core_info.current_task.stack_start)
+	task_stack := rawptr(per_core_info.current_task.(^KernelTask).stack_start)
 	hardware_stack := interrupt_globals.startup_apic_and_cpus[#force_inline get_cpu_index()].stack
 
 	// We need a stack to run the polling code. Switch to the core's main kernel stack before freeing the task stack.
-	(asm (hardware_stack: rawptr, task_stack: rawptr) [#align_stack, task_stack = %rdi] {
+	(asm (hardware_stack: rawptr, task_stack: rawptr) -> ! [#align_stack, task_stack = %rdi] {
 		mov %rsp, hardware_stack
 		call start_executing_task_queue
 	})(hardware_stack, task_stack)
@@ -136,15 +217,20 @@ start_executing_task_queue_entry_bounce :: proc "naked" () {
 // Any CPU that enters into executing task queue is pretty much guaranteed to stay here until the end of time.
 // Interrupts could fire to do stuff in between
 // Technically a cpu could escape via jumping out and not returning, but this is not a good idea.
-@(export)
-start_executing_task_queue :: proc "contextless" (old_stack: ^[4*4096]u8) {
+start_executing_task_queue :: proc "contextless" (old_stack: ^[4*4096]u8) -> ! {
 	context = kernel_default_context
 	per_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
-	if per_core_info.current_task.stack_was_allocated {
-		free(old_stack)
+	// A core can enter here directly on its hardware stack, in which case it
+	// has no current task to clean up. When reached through the bounce target,
+	// current_task is the completed kernel task and old_stack is its stack.
+	if per_core_info.current_task != nil {
+		current_task := per_core_info.current_task.(^KernelTask)
+		if current_task.stack_was_allocated {
+			free(old_stack)
+		}
+		free(current_task)
+		per_core_info.current_task = nil
 	}
-	free(per_core_info.current_task)
-	per_core_info.current_task = nil
 	// interrupts should already be enabled, but just in case
 	enable_interrupts()
 	
@@ -168,13 +254,29 @@ start_executing_task_queue :: proc "contextless" (old_stack: ^[4*4096]u8) {
 			// unlike when we suspend a task, we don't need to disable interrupts here or unlock the mutex in asm.
 			// nobody is threatening to steal out a hardware stack from under us. And the task's stack is completely inaccessible to other cores now.
 			spin_unlock(&task_globals.task_queue.mutex)
-			swap_page_table_root(next_task.page_table_base)
-			// setting rsp and rbp here isn't atomic, but even if an interrupt fires between them, the interrupt handler will restore rbp.
-			(asm(new_stack: u64, new_base: u64) -> ! [#volatile, #align_stack] {
-				mov %rbp, new_base
-				mov %rsp, new_stack
-				ret
-			})(next_task.stack_pointer, next_task.base_pointer)
+			switch next_task in per_core_info.current_task {
+				case ^KernelTask:
+					swap_page_table_root(next_task.page_table_base)
+					// setting rsp and rbp here isn't atomic, but even if an interrupt fires between them, the interrupt handler will restore rbp.
+					(asm(new_stack: u64, new_base: u64) -> ! [#volatile, #align_stack] {
+						mov %rbp, new_base
+						mov %rsp, new_stack
+						ret
+					})(next_task.stack_pointer, next_task.base_pointer)
+				case ^UserTask:
+					disable_interrupts()
+					swap_page_table_root(next_task.page_table_base)
+					(asm(new_stack: rawptr) [#volatile, new_stack = %rsp] {
+					})(&next_task.interrupt_stack)
+					interrupt_restore_everything()
+					iretq()
+				case nil:
+					spin_unlock(&task_globals.task_queue.mutex)
+					debug_proc_hcf("start_executing_task_queue", "dequeued a nil task", #location())
+				case: 
+					spin_unlock(&task_globals.task_queue.mutex)
+					debug_proc_hcf("start_executing_task_queue", "invalid task tag", #location())
+			}
 		}
 	}
 }

@@ -396,6 +396,17 @@ main :: proc "contextless" () {
 	context.temp_allocator = runtime.panic_allocator()
 	context.logger = serial_logger
 	kernel_default_context = context
+	init_all_procs()
+	slice.sort_by_cmp(all_procs[:], proc(a: KernelProcMetadata, b: KernelProcMetadata) -> slice.Ordering {
+		diff := (transmute(i64)a.address) - (transmute(i64)b.address)
+		if diff < 0 {
+			return .Less
+		} else if diff == 0 {
+			return .Equal
+		} else {
+			return .Greater
+		}
+	})
 	
 	intrinsics.atomic_store(cast(^int)&sink, intrinsics.atomic_load(&_rodata_placeholder))
 	sink = auto_cast usermode_entry
