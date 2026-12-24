@@ -96,7 +96,7 @@ RectBoundsY :: struct {y0,y1: i32}
 SyscallEntryType :: enum {SYSCALL, INTERRUPT}
 
 syscall_entry :: proc "naked" () {
-	syscall_hatch :: asm () -> (user_stack: uintptr, user_rip: uintptr) [#preserve %rcx, #preserve %rsp, user_rip = %rsi, user_stack = %rbx] {
+	syscall_hatch :: asm () [#align_stack, #preserve %rcx, #preserve %rsp] {
 		// First of all we need a stack, but rcx has our return address.
 		mov %rbx, %rsp
 		mov %rsi, %rcx
@@ -104,15 +104,69 @@ syscall_entry :: proc "naked" () {
 		rdtscp
 		// our cpu index is in rcx
 		add %rcx, %rcx
-		#byte 0x48 // mov %rsp, [%rdi + %rcx*8 + 8]
-		#byte 0x8B
-		#byte 0x64
-		#byte 0xCF
-		#byte 0x08
+		mov %rsp, [%rdi + %rcx*8 + 8]
+		mov %rdi, %rbx
+		call syscall_entry_phase_2
 	}
-	user_stack, user_rip := syscall_hatch()
+	syscall_hatch()
+}
+syscall_entry_phase_2 :: proc "contextless" (user_stack: uintptr, user_rip: uintptr) {
+	context = kernel_default_context
+	// we're on the hardware stack, but there's a small issue. If the user requested a syscall that suspends, we don't have a kernel task set up to handle it.
+	// let's create one.
+	per_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
+	user_task := per_core_info.current_task.(^UserTask)
+	kernel_task, kernel_task_alloc_error := new(KernelTask)
+	// flag all syscalls as having failed
+	if kernel_task_alloc_error != .None {
+		for &call in user_task.user_commandpage.pointer.commands {
+			if call.pending {
+				header := call.header
+				header.complete = true
+				header.status = .RETRY
+				header.pending = false
+				intrinsics.atomic_store(&call.header, header)
+			}		 
+		}
+	}
+	task_stack, task_stack_error := make_aligned([]u8, 4096*4, 4096)
+	if task_stack_error != .None {
+		free(kernel_task)
+		for &call in user_task.user_commandpage.pointer.commands {
+			if call.pending {
+				header := call.header
+				header.complete = true
+				header.status = .RETRY
+				header.pending = false
+				intrinsics.atomic_store(&call.header, header)
+			}		 
+		}
+	}
+	kernel_task.blocked_user_task = user_task
+	kernel_task.page_table_base = get_page_table_base()
+	kernel_task.stack_pointer = u64(uintptr(raw_data(task_stack))) + u64(len(task_stack))
+	kernel_task.stack_start = auto_cast &task_stack[0]
+	kernel_task.stack_was_allocated = true
+	per_core_info.current_task = kernel_task
+	// now I guess we need to execute that
+	(asm(new_stack: u64, user_stack: uintptr, user_rip: uintptr) [#align_stack, #volatile] {
+		mov %rsp, new_stack
+		mov %rdi, user_stack
+		mov %rsi, user_rip
+		call syscall_entry_phase_3
+	})(kernel_task.stack_pointer, user_stack, user_rip)
+
+}
+syscall_entry_phase_3 :: proc "contextless" (user_stack: uintptr, user_rip: uintptr) {
+	context = kernel_default_context
 	syscall_body(user_stack, user_rip)
-	pause()
+	per_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
+	task := per_core_info.current_task.(^KernelTask)
+	free(task.stack_start)
+	user_task := task.blocked_user_task
+	per_core_info.current_task = user_task
+	free(task)
+	sysret_hatch(user_rip, transmute(u64)USERMODE_FLAGS, user_stack, 0)
 }
 
 valid_user_address :: proc(#any_int address: i64) -> bool {
@@ -137,14 +191,10 @@ valid_user_slice_explicit :: proc(#any_int address: i64, #any_int length: i64) -
 	return length == 0 || (valid_user_address(address) && length > 0 && length < (1 << 48) && valid_user_address(i64(end_addr)) && !overflowed)
 }
 
-syscall_body :: proc "contextless" (user_stack, user_rip: uintptr) {
+syscall_body :: proc (user_stack, user_rip: uintptr) {
 	my_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
-	if my_core_info.in_syscall do return
-	my_core_info.in_syscall = true
-	command_page := cast(^SysCommandPage)my_core_info.current_task.(^UserTask).user_commandpage
-	context = kernel_default_context
+	command_page := my_core_info.current_task.(^KernelTask).blocked_user_task.user_commandpage.pointer
 	for &cmd_write_target in command_page.commands {
-		// copy here is mainly because we don't want command to be concurrently modified while we're reading it.
 		command := cmd_write_target
 		header := command.header
 		if header.pending {
@@ -261,8 +311,6 @@ syscall_body :: proc "contextless" (user_stack, user_rip: uintptr) {
 		}
 	}
 
-	my_core_info.in_syscall = false
-	sysret_hatch(user_rip, transmute(u64)USERMODE_FLAGS, user_stack, 0)
 }
 
 @(link_section=".usermode_data")
@@ -316,10 +364,19 @@ syscall_exec :: asm() [#volatile,
 @(link_section=".usermode_data")
 usermode_test_string := "hello, world!\n"
 
+@(link_section=".usermode_data")
+sector: [512]u8
+
+@(link_section=".usermode_data")
+us_text: [1025]u8
+
+@(link_section=".usermode_data")
+hexit:="0123456789ABCDEF"
+
 @(link_section=".usermode_text")
 usermode_code :: proc "contextless" () {
-	sector: [512]u8 = ---
 	memfill_u8(raw_data(sector[:]), 0, u64(len(sector)))
+
 	sector[511] = 0xcc
 	sector[510] = 0xfa
 	syscommands.commands[0].data1 = 0
@@ -335,6 +392,20 @@ usermode_code :: proc "contextless" () {
 	syscommands.commands[1].data3 = transmute(u64)RectBoundsY{50, 600}
 	intrinsics.atomic_store_explicit(&syscommands.commands[1].header, {
 		opcode = .DRAW_RECT,
+		complete = false,
+		pending = true,
+	}, .Release)
+	syscall_exec()
+	for i, ind in sector {
+		us_text[ind*2] = hexit[(i&0xf0)>>4]
+		us_text[ind*2 + 1] = hexit[(i&0x0f)]
+	}
+	us_text[1024] = '\n'
+
+	syscommands.commands[0].data1 = transmute(u64)raw_data(us_text[:])
+	syscommands.commands[0].data2 = u64(len(us_text))
+	intrinsics.atomic_store_explicit(&syscommands.commands[0].header, {
+		opcode = .PRINT_STRING,
 		complete = false,
 		pending = true,
 	}, .Release)

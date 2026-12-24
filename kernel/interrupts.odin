@@ -50,6 +50,8 @@ GDT :: struct #packed {
 	data32: SEGMENT_DESCRIPTOR,
 	user_data64: SEGMENT_DESCRIPTOR,
 	user_code64: SEGMENT_DESCRIPTOR,
+	code16: SEGMENT_DESCRIPTOR,
+	data16: SEGMENT_DESCRIPTOR,
 	tss: [0]TSS_DESCRIPTOR,
 }
 INTERRUPT_STACK_SIZE :: 16 * 1024
@@ -284,7 +286,6 @@ set_interrupt_gate :: proc "contextless" (vector: int, handler: proc "naked" () 
 
 PerCoreInfo :: struct {
 	current_task: Task,	
-	in_syscall: bool
 }
 
 interrupt_globals : struct {
@@ -790,7 +791,7 @@ ud_trap_interrupt_entry :: proc "naked" () -> ! {
 	// interrupt_restore_everything()
 }
 
-page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_address: rawptr) {
+page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_address: rawptr, faulting_rip: uintptr) {
 	PageFaultErrorCode :: bit_field u64 {
 		page_was_present: bool | 1,
 		page_access_was_write: bool | 1,
@@ -827,7 +828,8 @@ page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_
 		 "	instruction_fetch = ", error.instruction_fetch, "\n",
 		 "	protection_key_violation = ", error.protection_key_violation, "\n",
 		 "	shadow_stack = ", error.shadow_stack, "\n",
-		 "	error code = ", error_code, "\n"
+		 "	error code = ", error_code, "\n",
+		 "	faulting rip = ", rawptr(faulting_rip), "\n",
 	)
 
 	hcf()
@@ -842,11 +844,12 @@ page_fault_interrupt_entry :: proc "naked" () -> ! {
 		mov %rax, %cr2
 	})()
 	interrupt_save_everything()
-	error_code, fault_virtual_address := (asm () -> (error_code: u64, fault_virtual_address: rawptr) [#volatile, #preserve %rax]{
+	error_code, fault_virtual_address, faulting_rip:= (asm () -> (error_code: u64, fault_virtual_address: rawptr, faulting_rip: uintptr) [#volatile, #preserve %rax]{
 		mov error_code, [%rbp + 128]
+		mov faulting_rip, [%rbp + 136]
 		mov fault_virtual_address, %rax
 	})()
-	page_fault_interrupt_body(error_code, fault_virtual_address)
+	page_fault_interrupt_body(error_code, fault_virtual_address, faulting_rip)
 	interrupt_restore_everything()
 	(asm ()  [#volatile, #preserve %rax]{
 		#byte 0x58 // pop %rax
@@ -1070,7 +1073,7 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 	flush_tlb(rawptr(command_page_virtual))
 	mem.zero(rawptr(command_page_virtual), 4096)
 	new_task := new(UserTask)
-	new_task.user_commandpage = command_page_virtual
+	new_task.user_commandpage.value = command_page_virtual
 	new_task.page_table_base = new_page_table_root
 	interrupt_globals.per_core_info[get_cpu_index()].current_task = new_task
 	kprint_exclusive("We're good to go, boys\n")

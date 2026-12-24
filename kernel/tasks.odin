@@ -8,11 +8,15 @@ KernelTask :: struct {
 	base_pointer: u64,
 	page_table_base: ^PageMapLevel4,
 	stack_was_allocated: bool,
+	blocked_user_task: ^UserTask
 }
 UserTask :: struct {
 	interrupt_stack: [1024]u8,
 	page_table_base: ^PageMapLevel4,
-	user_commandpage: uintptr,
+	user_commandpage: struct #raw_union {
+		value: uintptr,
+		pointer: ^SysCommandPage
+	},
 }
 Task :: union {
 	^KernelTask,
@@ -35,7 +39,7 @@ task_globals : struct {
 task_suspend :: #force_no_inline proc "preserve/none" () {
 	// I would prefer not to save the base pointer, but preserve/none EXPLICITLY says to preserve rbp.
 	// We've found the one element of the empty set, and its name is rbp.
-	(asm() [#preserve %rbp, #align_stack] {
+	(asm() [#preserve %rbp, #align_stack, #volatile] {
 		// since we put #align_stack and this proc isn't naked, it did an empty push. We want rsp + 8
 		lea %rdi, [%rsp + 8]
 		mov %rsi, %rbp
@@ -208,7 +212,7 @@ start_executing_task_queue_entry_bounce :: proc "naked" () -> ! {
 	hardware_stack := interrupt_globals.startup_apic_and_cpus[#force_inline get_cpu_index()].stack
 
 	// We need a stack to run the polling code. Switch to the core's main kernel stack before freeing the task stack.
-	(asm (hardware_stack: rawptr, task_stack: rawptr) -> ! [#align_stack, task_stack = %rdi] {
+	(asm (hardware_stack: rawptr, task_stack: rawptr) -> ! [#volatile, #align_stack, task_stack = %rdi] {
 		mov %rsp, hardware_stack
 		call start_executing_task_queue
 	})(hardware_stack, task_stack)
