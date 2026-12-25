@@ -3,4 +3,5 @@ os1.img
 os2.img
 os3.img
 qemu.log
+kernel/proc_info.odin
 kbuild/
