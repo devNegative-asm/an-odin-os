@@ -213,8 +213,10 @@ syscall_body :: proc (user_stack, user_rip: uintptr) {
 				case .PRINT_STRING:
 					string_data := (transmute([^]u8)command.data1)[:command.data2]
 					if valid_user_slice(string_data) {
-						// can't be exclusive since a fault could steal execution before the lock is released
-						kprint(string_data)
+						shadow_slice := make([]u8, len(string_data))
+						// copy so that if this faults, it at least faults while I'm not holding the kprint lock
+						copy(shadow_slice, string_data)
+						kprint_exclusive(transmute(string)shadow_slice)
 						intrinsics.atomic_store_explicit(&cmd_write_target.header, success_header, .Release)
 					} else {
 						header.pending = false

@@ -62,3 +62,29 @@ recursive_spin_unlock :: proc "contextless" (lock: ^RecursiveSpinlock) {
 recursive_spin_lock_guard :: proc "contextless" (lock: ^RecursiveSpinlock) {
 	recursive_spin_lock(lock)
 }
+
+SuspendLock :: distinct u64
+suspend_lock :: proc "contextless" (lock: ^SuspendLock) {
+	locked := false
+	for !locked {
+		old_value, swapped := intrinsics.atomic_compare_exchange_strong(lock, 0, 1)
+		locked = swapped
+		if !locked {
+			task_suspend()
+		}
+	}
+}
+
+suspend_unlock :: proc "contextless" (lock: ^SuspendLock) {
+	intrinsics.atomic_store(lock, 0)
+}
+
+@(deferred_in=suspend_unlock)
+suspend_lock_guard :: proc "contextless" (lock: ^SuspendLock) {
+	suspend_lock(lock)
+}
+
+suspend_try_lock :: proc "contextless" (lock: ^SuspendLock) -> bool {
+	old_value, swapped := intrinsics.atomic_compare_exchange_strong(lock, 0, 1)
+	return swapped
+}

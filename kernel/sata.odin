@@ -1,5 +1,6 @@
 package kernel
 
+import "base:runtime"
 import "base:intrinsics"
 // the sata driver in sataloader.asm is entirely vibe coded and I don't really trust it to do anything more than load the kernel. I'll put my ACTUAL sata implementation here an maybe call it instead of using sataloader at some point in the future
 CONFIG_ADDRESS :: 0xCF8
@@ -516,7 +517,7 @@ HostToDeviceCommandFis :: struct {
 #assert(size_of(HBA_CommandTable) == 256)
 
 Sata_State :: struct {
-	dma_lock: RecursiveSpinlock,
+	dma_lock: SuspendLock,
 	port: ^HBA_Port,
 	port_reset_required: bool,
 	command_list: []HBA_CommandHeader,
@@ -529,6 +530,7 @@ SATA_COMMAND_TABLES_OFFSET :: 0x600
 SATA_COMMAND_TABLE_STRIDE :: 0x100
 SATA_DMA_BUFFER_OFFSET :: 0x2600
 SATA_COMMAND_TIMEOUT :: 10000000
+SATA_FAST_PATH_WAIT ::    100000
 SATA_READ_DMA_EXT :: 0x25
 SATA_WRITE_DMA_EXT :: 0x35
 SATA_PXIS_TFES :: u32(1) << 30
@@ -553,13 +555,13 @@ CLEAR_PORT_INTERRUPT_STATUSES :: HBA_PortInterruptFlags{
 	cold_port_detect_status = true,
 }
 
-read_pci :: proc(addr: PciAddress) -> (value: u32) {
+read_pci :: proc "contextless" (addr: PciAddress) -> (value: u32) {
 	out_dword(CONFIG_ADDRESS, transmute(u32)addr)
 	value = in_dword(CONFIG_DATA)
 	return value
 }
 
-sata_wait_u32_mask :: proc(value: ^u32, mask, expected: u32) -> bool {
+sata_wait_u32_mask :: proc "contextless" (value: ^u32, mask, expected: u32) -> bool {
 	for spin: u32 = 0; spin < SATA_COMMAND_TIMEOUT; spin += 1 {
 		if (value^ & mask) == expected do return true
 		pause()
@@ -572,12 +574,12 @@ sata_globals : struct {
 	sata_state: Sata_State,
 }
 
-write_pci :: proc(addr: PciAddress, value: u32) {
+write_pci :: proc "contextless" (addr: PciAddress, value: u32) {
 	out_dword(CONFIG_ADDRESS, transmute(u32)addr)
 	out_dword(CONFIG_DATA, value)
 }
 
-init_sata :: proc () {
+init_sata :: proc "contextless" () {
 	_, sata_device_exists := sata_globals.sata_controller.(PciAddress)
 	if sata_device_exists do return
 	for bus_number: u16 = 0; bus_number < 256; bus_number += 1 {
@@ -625,7 +627,7 @@ init_sata :: proc () {
 				if bar5 == 0xFFFFFFFF || (bar5 & 1) != 0 || bar5 == 0 do continue
 				bar5 &= 0xFFFFFFF0
 				// I would map it as uncacheable, but bootstrap part 2 does this for me.
-				// identity_map_page(u64(bar5 >> 12), .UNCACHEABLE, false, true, false)
+				identity_map_page(u64(bar5 >> 12), .UNCACHEABLE, false, true, false)
 				flush_tlb(rawptr(uintptr(u64(bar5 >> 12) << 12)))
 				abar := cast(^HBA_Memory)uintptr(bar5)
 
@@ -682,7 +684,7 @@ init_sata :: proc () {
 				port := &abar.ports[port_number]
 				port.ie = HBA_PortInterruptFlags{}
 
-				bit_field_set_then_poll(&port.cmd, "interface_communication_control", SataPortCommandLevel.ACTIVE, &port.cmd, "interface_communication_control", SataPortCommandLevel.IDLE) or_continue
+				bit_field_set_then_poll(&port.cmd, "interface_communication_control", SataPortCommandLevel.ACTIVE, &port.cmd, "interface_communication_control", SataPortCommandLevel.IDLE, nil) or_continue
 				activate_interface: {
 					for i in 0..<SATA_COMMAND_TIMEOUT {
 						if intrinsics.atomic_load(&port.ssts).ipm == 1 {
@@ -693,8 +695,8 @@ init_sata :: proc () {
 					}
 					continue
 				}
-				bit_field_set_then_poll(&port.cmd, "start", false, &port.cmd, "command_list_running", false) or_continue
-				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", false, &port.cmd, "fis_receive_running", false) or_continue
+				bit_field_set_then_poll(&port.cmd, "start", false, &port.cmd, "command_list_running", false, nil) or_continue
+				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", false, &port.cmd, "fis_receive_running", false, nil) or_continue
 				//Some bits in this system are write 1 to clear. the `is` bits are either read only, or write 1 to clear.
 				port.is = CLEAR_PORT_INTERRUPT_STATUSES
 				port.serr = transmute(SataError)u32(0xFFFFFFFF)
@@ -726,8 +728,8 @@ init_sata :: proc () {
 					command.ctba =table_address
 				}
 
-				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", true, &port.cmd, "fis_receive_running", true) or_continue
-				bit_field_set_then_poll(&port.cmd, "start", true, &port.cmd, "command_list_running", true) or_continue
+				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", true, &port.cmd, "fis_receive_running", true, nil) or_continue
+				bit_field_set_then_poll(&port.cmd, "start", true, &port.cmd, "command_list_running", true, nil) or_continue
 
 				addr.offset = 0
 				sata_globals.sata_state = Sata_State{
@@ -756,13 +758,22 @@ AppLevelSataError :: enum {
 	RESTART_REQUIRED,
 }
 
+// for kernel loops which would otherwise spin for a long time, this one will suspend if it waits too long
+// We don't want to suspend forever because we'll be holding the suspend_lock and it's better to report the error sooner rather than wait for potentially thousands of cycles of the task queue
+pause_suspend_if_slow :: proc(i: int) {
+	if i % SATA_FAST_PATH_WAIT == SATA_FAST_PATH_WAIT - 1 {
+		task_suspend()
+	} else {
+		pause()
+	}
+}
+
+// must be called while running a kernel task
 sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (bytes_copied: int, success: AppLevelSataError) {
 	if len(data) & 0x1ff != 0 do return 0, .INVALID_INPUT
 	if sector < 0 do return 0, .INVALID_INPUT
 	if !sata_globals.sata_state.initialized do return 0, .NO_SATA_DEVICE_INITIALIZED
 	if len(data) == 0 do return 0, .OK
-
-
 	max_sector_count := u64(1) << 48
 	first_sector := u64(sector)
 	num_sectors := u64(len(data)) >> 9
@@ -774,21 +785,21 @@ sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (bytes_copied:
 	port := state.port
 	max_dma_bytes_per_command := u64(len(state.dma_buffer)) & transmute(u64)i64(-512)
 	max_dma_sectors_per_command := min(max_dma_bytes_per_command >> 9, u64(max(u16)))
-
-
 	if max_dma_sectors_per_command < 1 do return 0, .SATA_SETUP_ERROR
-
 	num_sectors_in_tranfer :u64= 0
+
+	// since we only support 1 DMA region right now, we will enforce single ownership of it.
+	suspend_lock(&sata_globals.sata_state.dma_lock)
+
 	defer if success == .TIMEOUT || success == .RESTART_REQUIRED {
-		recursive_spin_lock_guard(&sata_globals.sata_state.dma_lock)
 		sata_globals.sata_state.port_reset_required = true
 		// best effort attempt to restart the port. If it times out again, I think we give up?
-		if bit_field_set_then_poll(&port.cmd, "start", false, &port.cmd, "command_list_running", false) {
-			if bit_field_set_then_poll(&port.cmd, "fis_receive_enable", false, &port.cmd, "fis_receive_running", false) {
+		if bit_field_set_then_poll(&port.cmd, "start", false, &port.cmd, "command_list_running", false, context) {
+			if bit_field_set_then_poll(&port.cmd, "fis_receive_enable", false, &port.cmd, "fis_receive_running", false, context) {
 				port.is = CLEAR_PORT_INTERRUPT_STATUSES
 				port.serr = transmute(SataError)u32(0xFFFFFFFF)
-				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", true, &port.cmd, "fis_receive_running", true)
-				bit_field_set_then_poll(&port.cmd, "start", true, &port.cmd, "command_list_running", true)
+				bit_field_set_then_poll(&port.cmd, "fis_receive_enable", true, &port.cmd, "fis_receive_running", true, context)
+				bit_field_set_then_poll(&port.cmd, "start", true, &port.cmd, "command_list_running", true, context)
 				sata_globals.sata_state.port_reset_required = false
 			}
 		}
@@ -798,7 +809,6 @@ sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (bytes_copied:
 		num_sectors_in_tranfer = min(max_dma_sectors_per_command, num_sectors - sector_index)
 		num_bytes_in_transfer := num_sectors_in_tranfer << 9
 		sector := sector_index + first_sector
-		recursive_spin_lock_guard(&sata_globals.sata_state.dma_lock)
 		if sata_globals.sata_state.port_reset_required || !(port.cmd.start && port.cmd.fis_receive_running) {
 			return already_copied, .RESTART_REQUIRED
 		}
@@ -812,7 +822,7 @@ sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (bytes_copied:
 				if !(task_file.data_transfer_requested || task_file.busy) {
 					break wait_for_not_busy
 				}
-				pause()
+				pause_suspend_if_slow(i)
 			}
 			return already_copied, .TIMEOUT
 		}
@@ -828,7 +838,7 @@ sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (bytes_copied:
 				// upcast to u64 so the upper bits are zeroed and we're guaranteed to find a 0 somewhere.
 				lowest_unallocated_slot := intrinsics.count_trailing_ones(u64(slots_already_in_use_or_requested))
 				if lowest_unallocated_slot >= u64(len(state.command_list)) {
-					pause()
+					pause_suspend_if_slow(i)
 					continue
 				}
 				//TODO: mutex around each slot & use different DMA regions to increase paralellism
@@ -876,7 +886,7 @@ sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (bytes_copied:
 				if port.ci & mask == 0 {
 					break command_completion
 				}
-				pause()
+				pause_suspend_if_slow(i)
 			}
 			return already_copied, .TIMEOUT
 		}
@@ -891,15 +901,17 @@ sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (bytes_copied:
 	return len(data), .OK
 }
 
+// must be called while running a kernel task
 sata_read :: proc(source_sector: int, destination_slice: []u8) -> (bytes_written: int, success: AppLevelSataError) {
 	return sata_transfer(source_sector, destination_slice, false)
 }
 
+// must be called while running a kernel task
 sata_write :: proc(destination_sector: int, source_slice: []u8) -> (bytes_written: int, success: AppLevelSataError) {
 	return sata_transfer(destination_sector, source_slice, true)
 }
 
-bit_field_set_then_poll :: proc "contextless" (source: ^$T, $name: string, value: $V, dest: ^$U, $dest_name: string, expected: $E, preserve_mask:Maybe(T) = nil) -> (success: bool) where 
+bit_field_set_then_poll :: proc "contextless" (source: ^$T, $name: string, value: $V, dest: ^$U, $dest_name: string, expected: $E, ctx:Maybe(runtime.Context), preserve_mask:Maybe(T) = nil) -> (success: bool) where 
 	intrinsics.type_is_bit_field(T) && intrinsics.type_is_bit_field(U) &&
 	intrinsics.type_field_bit_offset(T, name) < 32 && intrinsics.type_field_bit_offset(U, dest_name) < 32 &&
 	intrinsics.type_field_type(T, name) == V && intrinsics.type_field_type(U, dest_name) == E &&
@@ -926,7 +938,12 @@ bit_field_set_then_poll :: proc "contextless" (source: ^$T, $name: string, value
 		if output_data == exp {
 			return true
 		}
-		pause()
+		ok: bool
+		if context, ok = ctx.(runtime.Context); ok {
+			pause_suspend_if_slow(i)
+		} else {
+			pause()
+		}
 	}
 	return false
 }

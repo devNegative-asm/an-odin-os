@@ -45,7 +45,10 @@ load_addr_map_loop:
 end_load_addr_map_loop:
 	jmp 0x2000:0x0000
 
+times 400-($-$$) db 0
 align 4
+boot_drive:
+	dd 0
 dap:
 	db 0x10			 ; Packet size
 	db 0				; Reserved
@@ -54,10 +57,6 @@ dap:
 	dw 0x2000		   ; Destination segment (0x20000)
 	dq 1				; Starting sector
 
-boot_drive:
-	db 0
-
-dq 0
 
 times 446-($-$$) db 0
 

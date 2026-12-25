@@ -4,7 +4,8 @@ ORG BASE
 
 EDID_SEG equ 0x1fe0
 MODEINFO_SEG equ 0x0fe0
-
+DAP_ADDR equ (404 + 0x7c00)
+BOOT_DRIVE_ADDR equ (400 + 0x7c00)
 
 ; still in real mode
 _start:
@@ -635,7 +636,7 @@ enable_protected:
 	or al, 1	   ; set PE (Protection Enable) bit in CR0 (Control Register 0)
 	mov cr0, eax
 
-	jmp dword 08h:protected
+	jmp dword 0x08:protected
 
 ALIGN 64
 gdtr_desc:
@@ -646,27 +647,41 @@ ALIGN 64
 gdt:
 	dq 0
 
-	;code 
+	; code 
 	dw 0xffff ; limit
 	dw 0 ; base
 	db 0
 	db 0x9a ; access byte
 	db 0xcf ; limit + flags
 	db 0 ; base
-	;code x64
+	; code x64
 	dw 0xffff ; limit
 	dw 0 ; base
 	db 0
 	db 0x9a ; access byte
 	db 0xaf ; limit + flags
 	db 0 ; base
-	;data
+	; data
 	dw 0xffff ; limit
 	dw 0 ; base
 	db 0
 	db 0x92 ; access byte
 	db 0xcf ; limit + flags
 	db 0 ; base
+	; data 16 bit
+	dw 0xffff
+	dw 0x0000
+	db 0x02
+	db 0x92
+	db 0x00
+	db 0
+	; code 16 bit
+	dw 0xffff
+	dw 0x0000
+	db 0x02
+	db 0x9a
+	db 0x00
+	db 0
 
 gdt_end:
 
@@ -685,6 +700,43 @@ protected:
 protected__start:
 	cli
 protected_start:
+
+	mov esp, 0x10000000
+
+	; The OS belongs at address 0x100000
+	; but real mode can't write there, so we memcpy instead
+
+	push (SECTOR_COUNT + 7)/8
+	push 0x100000
+	push 65
+load_os_loop:
+	mov DWORD [realmode_thunk_esi], DAP_ADDR
+	mov al, [BOOT_DRIVE_ADDR]
+	mov [realmode_thunk_edx], eax
+	mov DWORD [realmode_thunk_eax], 0x4200
+	mov DWORD [realmode_thunk_interrupt_number], 0x13
+	mov WORD [DAP_ADDR + 2], 8
+	mov WORD [DAP_ADDR + 4], 0x0000 ; Destination offset
+	mov WORD [DAP_ADDR + 6], 0x2800 ; Destination segmen
+	pop eax
+	mov DWORD [DAP_ADDR + 8], eax ; Starting sector
+	mov DWORD [DAP_ADDR + 12], 0 ; starting sector high
+	add eax, 8
+	push eax
+	call run_bios_thunk_32
+	pop ebp
+	pop edi
+	mov esi, 0x28000
+	mov ecx, 4096
+	cld
+	rep movsb
+	pop eax; sector count
+	sub eax, 1
+	push eax
+	push edi
+	push ebp
+	jnz load_os_loop
+	add esp, 12
 
 	mov edx, cr4
 	; enable rdtsc at all privelege levels and turn off PCID
@@ -707,7 +759,6 @@ protected_start:
 	lea eax, page_map_lv_4
 	mov cr3, eax
 
-	; enable paging
 	mov ecx, cr0
 	; enable paging, MP/NE, and clear EM for AVX/SSE state
 	and ecx, ~(1 << 2)
@@ -730,54 +781,9 @@ reloadCS:
 	mov word [rax], 0x0F59
 
 	; we are in 64 bit mode. Cool.
+	mov esp, 0x10000000 - 0x200000
+	call       0x100000
 
-	; Find the AHCI BAR and identity-map its MMIO range uncached.
-	call find_ahci_mmio
-	jc ahci_mmio_fail
-	mov r12, rax				 ; Physical MMIO base
-	mov r13, rdx				 ; MMIO range size
-	mov r14, rax
-	and r14, -0x200000			; First 2 MiB page covering the range
-	lea r15, [r12 + r13]		 ; End of MMIO range
-	mov rax, 0x100000000
-	cmp r15, rax
-	ja ahci_mmio_fail
-
-map_ahci_mmio_page:
-	cmp r14, r15
-	jae map_ahci_mmio_done
-
-	; Select the page directory from the address's 1 GiB region.
-	mov rcx, r14
-	shr rcx, 30
-	lea rdi, [rel page_map_lv_3]
-	mov rdi, [rdi + rcx*8]
-	and rdi, -4096
-
-	; Install an uncached 2 MiB identity mapping (P|RW|PWT|PCD|PS).
-	mov rax, r14
-	shr rax, 21
-	and eax, 0x1FF
-	mov rdx, r14
-	or rdx, 0x09B
-	mov [rdi + rax*8], rdx
-	invlpg [r14]
-
-	add r14, 0x200000
-	jmp map_ahci_mmio_page
-
-map_ahci_mmio_done:
-
-	; load the rest of the sectors (65 + ) via sata
-	jmp load_sectors_boot
-
-ahci_mmio_fail:
-	cli
-ahci_mmio_halt:
-	hlt
-	jmp ahci_mmio_halt
-
-%include "sataloader.asm"
 
 
 ; starting page map - let's identity map 256MiB at the start of RAM
@@ -1092,6 +1098,127 @@ found_my_apic:
 	mov QWORD [sanity], 123456789
 	jmp QWORD [entry_point_64_addr]
 
+
+
+BITS 16
+finally_in_real_mode:
+	xor ax, ax
+	mov ss, ax
+	mov ax, 0x2000
+	mov ds, ax
+	mov es, ax
+	mov sp, 0x7C00
+	mov ebx, cs:[realmode_thunk_ebx]
+	mov ecx, cs:[realmode_thunk_ecx]
+	mov edx, cs:[realmode_thunk_edx]
+	mov edx, cs:[realmode_thunk_edx]
+	mov edi, cs:[realmode_thunk_edi]
+	mov esi, cs:[realmode_thunk_esi]
+	mov ebp, cs:[realmode_thunk_ebp]
+	mov ax, cs:[realmode_thunk_es]
+	mov es, ax
+	mov ax, cs:[realmode_thunk_ds]
+	mov ds, ax
+	mov ax, cs:[realmode_thunk_gs]
+	mov gs, ax
+	mov ax, cs:[realmode_thunk_fs]
+	mov fs, ax
+	mov al, cs:[realmode_thunk_interrupt_number]
+	mov byte cs:[interrupt_thunk + 1], al
+	mov eax, cs:[realmode_thunk_eax]
+	push DWORD cs:[realmode_thunk_eflags]
+	popfd
+	sti
+interrupt_thunk:
+	int 0h
+	mov cs:[realmode_thunk_eax], eax
+	mov cs:[realmode_thunk_ebx], ebx
+	mov cs:[realmode_thunk_ecx], ecx
+	mov cs:[realmode_thunk_edx], edx
+	mov cs:[realmode_thunk_edx], edx
+	mov cs:[realmode_thunk_edi], edi
+	mov cs:[realmode_thunk_esi], esi
+	mov cs:[realmode_thunk_ebp], ebp
+	pushfd
+	pop eax
+	mov cs:[realmode_thunk_eflags], eax
+	cli
+	mov ax, es
+	mov cs:[realmode_thunk_es], ax
+	mov ax, ds
+	mov cs:[realmode_thunk_ds], ax
+	mov ax, gs
+	mov cs:[realmode_thunk_gs], ax
+	mov ax, fs
+	mov cs:[realmode_thunk_fs], ax
+
+	mov ecx, cr0
+	or ecx,1
+	mov cr0, ecx
+	jmp dword 0x08:exit_bios_thunk
+
+BITS 32
+exit_bios_thunk:
+	mov ax, 18h
+	mov ds, ax
+	mov es, ax
+	mov fs, ax
+	mov gs, ax
+	mov ss, ax
+	mov esp, [realmode_thunk_esp]
+	add esp, 4
+	jmp [realmode_thunk_return_addr]
+run_bios_thunk_32:
+	cli
+	mov [realmode_thunk_esp], esp
+	pop esp
+	mov [realmode_thunk_return_addr], esp
+	jmp WORD 0x28:enter_into_real_mode
+BITS 16
+enter_into_real_mode:
+	mov ax, 0x20
+	mov ds, ax
+	mov es, ax
+	mov fs, ax
+	mov gs, ax
+	mov ss, ax
+	mov eax, cr0 
+	and al, ~1
+	mov cr0, eax
+	jmp WORD 0x2000:finally_in_real_mode
+
+times 0x7f80-($-$$) db 0
+
+realmode_thunk_return_addr:
+	dd 0
+realmode_thunk_eax:
+	dd 0
+realmode_thunk_eflags:
+	dd 0
+realmode_thunk_ebx:
+	dd 0
+realmode_thunk_ecx:
+	dd 0
+realmode_thunk_edx:
+	dd 0
+realmode_thunk_edi:
+	dd 0
+realmode_thunk_esi:
+	dd 0
+realmode_thunk_ebp:
+	dd 0
+realmode_thunk_es:
+	dd 0
+realmode_thunk_ds:
+	dd 0
+realmode_thunk_gs:
+	dd 0
+realmode_thunk_fs:
+	dd 0
+realmode_thunk_esp:
+	dd 0
+realmode_thunk_interrupt_number:
+	db 0
 
 times 0x8000-($-$$) db 0
 ; 28000

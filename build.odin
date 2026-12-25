@@ -80,8 +80,10 @@ main :: proc() {
 	os3_size_pages := os3_stat.size / 4096
 	os3_size_sectors := os3_stat.size / 512
 	assert(os3_stat.size % 4096 == 0)
-	exec({"nasm", "-f", "bin", "bootloader.asm", "-o", "os1.img"})
-	exec({"nasm", "-f", "bin", "protected.asm", "-o", "os2.img", fmt.aprintf("-DSECTOR_COUNT=%d", os3_size_sectors)})
+	sectors_arg := fmt.aprintf("-DSECTOR_COUNT=%d", os3_size_sectors)
+	fmt.println("sectors count: ", sectors_arg)
+	exec({"nasm", "-f", "bin", "bootloader.asm", "-o", "os1.img", sectors_arg})
+	exec({"nasm", "-f", "bin", "protected.asm", "-o", "os2.img", sectors_arg})
 	one, e := os.read_entire_file("os1.img", context.allocator)
 	if e != nil do fmt.panicf("%v", e)
 	two, e2 := os.read_entire_file("os2.img", context.allocator)
@@ -97,8 +99,9 @@ main :: proc() {
 	if len(data) < (1<<20) {
 		exec({"truncate", "-s", "1M", "os.img"})
 	}
+	QEMU_PATH := os.lookup_env_alloc("QEMU_PATH", context.allocator) or_else "qemu-system-x86_64"
 	cmd: []string = {
-		"../qemu/qemu-11.1.4/build/qemu-system-x86_64",
+		QEMU_PATH,
 		"-machine", "q35,accel=kvm,kernel-irqchip=split",
 		"-device", "intel-iommu,intremap=on,eim=on",
 		"-cpu", "Broadwell,x2apic=on,hle=off,rtm=off,enforce",
@@ -119,9 +122,6 @@ main :: proc() {
 		stderr = os.stderr,
 	})
 	_, _ = os.process_wait(process)
-	for c in cmd {
-		fmt.printf("%s ", c)
-	}
 	fmt.println()
 }
 

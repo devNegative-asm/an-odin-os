@@ -995,10 +995,7 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 		hlt()
 	}
 	if cpu_index != 1 {
-		hcf()
-		// for {
-		// 	start_executing_task_queue(nil)
-		// }
+		start_executing_task_queue(nil)
 	}
 	context = {
 		allocator = kallocator_globals.kallocator,

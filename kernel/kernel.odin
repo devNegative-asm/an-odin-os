@@ -495,6 +495,8 @@ main :: proc "contextless" () {
 	mem.zero(&volatile_superpage, size_of(volatile_superpage))
 	identity_map_page(u64(uintptr(&volatile_superpage)), .UNCACHEABLE, false, true, false)
 
+	init_sata()
+
 	// user mode needs access to every level of the page table in order to run. We can keep our identity mapped kernel excluded
 	// but the level 4 page table and PDPT need to be user accessible. it doesn't matter if we set the user access bit for non-present entries
 	// actual permission checks will happen at level 1 and 2.
@@ -562,7 +564,6 @@ main :: proc "contextless" () {
 	cls({r = fill})
 	context.allocator = kallocator_globals.kallocator
 	kernel_default_context = context
-	init_sata()
 	init_page_allocator(ram_memory_ranges[:])
 
 

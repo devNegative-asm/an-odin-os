@@ -3,3 +3,10 @@ Requirements:
 2. 512MB of RAM or more
 3. PS/2 Mouse & keyboard
 4. BIOS compatible with linear framebuffer VBE 2.0
+5. Installed on a sata drive
+
+To build and run:
+`odin run .`
+
+to run with a specific version of qemu,
+QEMU_PATH="../qemu/qemu-11.1.4/build/qemu-system-x86_64" odin run .
