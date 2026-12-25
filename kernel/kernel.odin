@@ -493,7 +493,6 @@ main :: proc "contextless" () {
 		identity_map_page(page_index, .WRITE_COMBINING)
 	}
 	mem.zero(&volatile_superpage, size_of(volatile_superpage))
-	identity_map_page(u64(uintptr(&volatile_superpage)), .UNCACHEABLE, false, true, false)
 
 	init_sata()
 
@@ -519,7 +518,7 @@ main :: proc "contextless" () {
 	// We've got a couple address ranges we can use as general purpose ram. There's the area between the current kheap offset and the kernel stack (kernel stack is @ 0x10000000 - 16k to 0x10000000)
 	// then there's any ram part of that same address range that lies after the kernel stack (0x10000000+)
 	// then there's any ram with a higher address that isn't MMIO. (usually going to be above 4GB since there's a hole at 2GB and MMIO is generally mapped toward the end of that range)
-	for i := 0; address_range_table[i].recordSize > 0; i+=1 {
+	for i := 0; i < 1024 && address_range_table[i].recordSize > 0; i+=1 {
 		if address_range_table[i].type == .MEMORY {
 			base := uintptr(address_range_table[i].addr)
 			length := uintptr(address_range_table[i].length)

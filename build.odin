@@ -1,7 +1,6 @@
 #+feature dynamic-literals
 package my_os
 import "core:os"
-import "core:io"
 import "base:runtime"
 import "core:slice"
 import "core:fmt"
@@ -16,7 +15,7 @@ main :: proc() {
 
 	kpckg := parser.collect_package("kernel") or_else fmt.panicf("parsing kernel")
 	
-	proc_info := os.open("kernel/proc_info.odin", {.Write, .Create}) or_else fmt.panicf("writing proc metadata")
+	proc_info := os.open("kernel/proc_info.odin", {.Write, .Create, .Trunc}) or_else fmt.panicf("writing proc metadata")
 	os.write_string(proc_info, "package kernel\n")
 	os.write_string(proc_info, "KernelProcMetadata :: struct { address: rawptr, name:string }\n")
 	os.write_string(proc_info, "init_all_procs :: proc \"contextless\" () {\n")
@@ -232,7 +231,7 @@ cpuid_01 :: proc "contextless" () -> (rv: CPUID_01_Info) {
 		cpuid;
 		mov [rv], %eax
 		mov [rv + 0x04], %ebx
-		mov [rv + 0x08], %edx
+		mov [rv + 0x08], %ecx
 		mov [rv + 0x0c], %edx
 	})(&rv)
 	return

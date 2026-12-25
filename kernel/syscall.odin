@@ -128,6 +128,7 @@ syscall_entry_phase_2 :: proc "contextless" (user_stack: uintptr, user_rip: uint
 				intrinsics.atomic_store(&call.header, header)
 			}		 
 		}
+		sysret_hatch(user_rip, transmute(u64)USERMODE_FLAGS, user_stack, 0)
 	}
 	task_stack, task_stack_error := make_aligned([]u8, 4096*4, 4096)
 	if task_stack_error != .None {
@@ -141,6 +142,7 @@ syscall_entry_phase_2 :: proc "contextless" (user_stack: uintptr, user_rip: uint
 				intrinsics.atomic_store(&call.header, header)
 			}		 
 		}
+		sysret_hatch(user_rip, transmute(u64)USERMODE_FLAGS, user_stack, 0)
 	}
 	kernel_task.blocked_user_task = user_task
 	kernel_task.page_table_base = get_page_table_base()
@@ -213,10 +215,7 @@ syscall_body :: proc (user_stack, user_rip: uintptr) {
 				case .PRINT_STRING:
 					string_data := (transmute([^]u8)command.data1)[:command.data2]
 					if valid_user_slice(string_data) {
-						shadow_slice := make([]u8, len(string_data))
-						// copy so that if this faults, it at least faults while I'm not holding the kprint lock
-						copy(shadow_slice, string_data)
-						kprint_exclusive(transmute(string)shadow_slice)
+						kprint(transmute(string)string_data)
 						intrinsics.atomic_store_explicit(&cmd_write_target.header, success_header, .Release)
 					} else {
 						header.pending = false
@@ -233,30 +232,36 @@ syscall_body :: proc (user_stack, user_rip: uintptr) {
 					y1 := u32(clamp(vert.y1, 0, i32(vbe_mode.y_resolution)))
 					x0 := u32(clamp(horiz.x0, 0, i32(vbe_mode.x_resolution)))
 					x1 := u32(clamp(horiz.x1, 0, i32(vbe_mode.x_resolution)))
-					w := x1 - x0
-					if vbe_mode.bits_per_pixel == 32 {
-						color := format_color(color, u32)
-						for j in y0..<y1 {
-							pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j) + uintptr(x0) * 4)
-							memfill_u32(pixel, color, u64(w))
+					if x1 >= x0 {
+						w := intrinsics.saturating_sub(x1, x0)
+						if vbe_mode.bits_per_pixel == 32 {
+							color := format_color(color, u32)
+							for j in y0..<y1 {
+								pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j) + uintptr(x0) * 4)
+								memfill_u32(pixel, color, u64(w))
+							}
+						} else if vbe_mode.bits_per_pixel == 24 {
+							color := format_color(color, u32)
+							u24 :: struct { l,m,h: u8 }
+							v: u24 = (cast(^u24)&color)^
+							for j in y0..<y1 {
+								pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j))
+								line := slice.from_ptr(cast(^u24)pixel, int(vbe_mode.x_resolution))
+								slice.fill(line[x0:x1], v)
+							}
+						} else if vbe_mode.bits_per_pixel == 16 {
+							color := format_color(color, u16)
+							for j in y0..<y1 {
+								pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j) + uintptr(x0) * 2)
+								memfill_u16(pixel, color, u64(w))
+							}
 						}
-					} else if vbe_mode.bits_per_pixel == 24 {
-						color := format_color(color, u32)
-						u24 :: struct { l,m,h: u8 }
-						v: u24 = (cast(^u24)&color)^
-						for j in y0..<y1 {
-							pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j))
-							line := slice.from_ptr(cast(^u24)pixel, int(vbe_mode.x_resolution))
-							slice.fill(line[x0:x1], v)
-						}
-					} else if vbe_mode.bits_per_pixel == 16 {
-						color := format_color(color, u16)
-						for j in y0..<y1 {
-							pixel := rawptr(uintptr(vbe_mode.phys_base_pointer + u32(vbe_mode.bytes_per_scanline) * j) + uintptr(x0) * 2)
-							memfill_u16(pixel, color, u64(w))
-						}
+						intrinsics.atomic_store_explicit(&cmd_write_target.header, success_header, .Release)
+					} else {
+						header := success_header
+						header.status = .INVALID_RANGE
+						intrinsics.atomic_store_explicit(&cmd_write_target.header, header, .Release)
 					}
-					intrinsics.atomic_store_explicit(&cmd_write_target.header, success_header, .Release)
 				case .READ_SECTOR:
 
 					sector := transmute(int)command.data1

@@ -163,7 +163,19 @@ ACPI_APIC_Header :: struct #packed {
 	flags: u32
 }
 GenericAddressStructure :: struct #packed {
-	address_space: u8,
+	address_space: enum u8 {
+		SYSTEM_MEMORY,
+		SYSTEM_IO,
+		PCI_CONFIGURATION,
+		EMBEDDED_CONTROLLER,
+		SYSTEM_MANAGEMENT_BUS,
+		SYSTEM_CMOS,
+		PCI_DEVICE_BAR_TARGET,
+		INTELLIGENT_PLATFORM_MANAGEMENT_INFRASTRUCTURE,
+		GENERAL_PURPOSE_IO,
+		GENERIC_SERIAL_BUS,
+		PLATFORM_COMMUNICATION_CHANNEL,
+	},
 	bit_width: u8,
 	bit_offset: u8,
 	access_size: u8,
@@ -352,7 +364,7 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 	for offset in 0..<64 {
 		maybe := edba_ptr[offset]
 		if transmute(string)maybe[:8] == "RSD PTR " {
-			rsdp_m = transmute(^RSDP)edba_ptr
+			rsdp_m = transmute(^RSDP)&edba_ptr[offset]
 		}
 	}
 	if rsdp_m == nil {
@@ -621,7 +633,7 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 		kprint(fmt.bprintfln(temp_buffer, "timers:\n\tacpi: %d->%d\n\ttsc: %d->%d\n\tcrystal: %d->%d", acpi_timer_0, acpi_timer_1, tsc_0, tsc_1, ending_crystal_count, starting_crystal_count))
 		// math time yay
 		acpi_timer_frequency := 3579545.0
-		time_elapsed_s := f64(acpi_timer_1 - acpi_timer_0) / acpi_timer_frequency
+		time_elapsed_s := f64((acpi_timer_1 - acpi_timer_0) & 0xffffff) / acpi_timer_frequency
 		apic_crystal_frequency := f64(starting_crystal_count - ending_crystal_count) / time_elapsed_s
 		tsc_frequency := f64(tsc_1 - tsc_0) / time_elapsed_s
 		kprint(fmt.bprintfln(temp_buffer, "frequencies:\n\tacpi: %f\n\ttsc: %f\n\tcrystal: %f", 
@@ -986,6 +998,7 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 		.interrupt,
 		.virtual_8086,
 		.alignment_check,
+		.direction,
 		.trap,
 	})
 
@@ -994,7 +1007,7 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 	for !intrinsics.atomic_load(&kallocator_globals.flags).page_allocator_initialized {
 		hlt()
 	}
-	if cpu_index != 1 {
+	if !((interrupt_globals.initial_cpu_index != 0 && cpu_index == 0) || (interrupt_globals.initial_cpu_index == 0 && cpu_index == 1)) {
 		start_executing_task_queue(nil)
 	}
 	context = {
@@ -1166,7 +1179,7 @@ map_timer_block :: proc "contextless" () -> (mapped: bool) {
 	if interrupt_globals.fadt.x_pm_timer_block.address == 0 {
 		return
 	}
-	if interrupt_globals.rsdp.revision >= 2 && interrupt_globals.fadt.x_pm_timer_block.address != 0 {
+	if interrupt_globals.rsdp.revision >= 2 && interrupt_globals.fadt.x_pm_timer_block.address != 0 && interrupt_globals.fadt.x_pm_timer_block.address_space == .SYSTEM_MEMORY {
 		identity_map_page(interrupt_globals.fadt.x_pm_timer_block.address >> 12, .UNCACHEABLE, allow_execute = false)
 		return true
 	}
@@ -1182,6 +1195,9 @@ read_acpi_timer :: proc "contextless" () -> (timestamp: u32, success:bool) {
 	}
 	if interrupt_globals.fadt.pm_timer_length != 4 {
 		return
+	}
+	if interrupt_globals.rsdp.revision >= 2 && interrupt_globals.fadt.x_pm_timer_block.address != 0 && interrupt_globals.fadt.x_pm_timer_block.address_space == .SYSTEM_IO {
+		return in_dword(u16(interrupt_globals.fadt.x_pm_timer_block.address)), true
 	}
 	if interrupt_globals.rsdp.revision >= 2 && interrupt_globals.fadt.x_pm_timer_block.address != 0 {
 		addr := cast(^u32)uintptr(interrupt_globals.fadt.x_pm_timer_block.address)

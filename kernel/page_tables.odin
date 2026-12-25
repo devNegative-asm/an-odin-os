@@ -387,7 +387,7 @@ insert_new_page :: proc(virtual: uintptr, physical: uintptr, caching: CachingSet
 	}
 
 	level_1_entry := &pt1.entries[breakdown.level1]
-	if level_1_entry.present do return page_level_1, false, true
+	if level_1_entry.present do return level_1_entry, false, true
 	level_1_entry.pat, level_1_entry.write_through, level_1_entry.cache_disable = cache_bools(caching)
 	level_1_entry.allow_write = true
 	level_1_entry.allow_user_access = allow_user_access

@@ -628,6 +628,7 @@ init_sata :: proc "contextless" () {
 				bar5 &= 0xFFFFFFF0
 				// I would map it as uncacheable, but bootstrap part 2 does this for me.
 				identity_map_page(u64(bar5 >> 12), .UNCACHEABLE, false, true, false)
+				identity_map_page(u64(bar5 >> 12) + 1, .UNCACHEABLE, false, true, false)
 				flush_tlb(rawptr(uintptr(u64(bar5 >> 12) << 12)))
 				abar := cast(^HBA_Memory)uintptr(bar5)
 

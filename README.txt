@@ -4,6 +4,7 @@ Requirements:
 3. PS/2 Mouse & keyboard
 4. BIOS compatible with linear framebuffer VBE 2.0
 5. Installed on a sata drive
+6. AVX support, RDTSCP support, x2apic support
 
 To build and run:
 `odin run .`

@@ -78,6 +78,7 @@ interrupt_save_everything :: asm() [#volatile, #clobber memory, #align_stack, #p
 	vmovups [%rsp+32*0xF], %ymm15
 	// if we want to store more here, we can, eg: fs, gs segment bases, x87 state or whatever
 	sub %rsp, 0x160
+	cld
 
 }
 
