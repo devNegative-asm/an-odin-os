@@ -4,6 +4,7 @@ import "core:mem"
 import "core:fmt"
 import "base:runtime"
 import "base:intrinsics"
+import "../page_allocator"
 
 
 IDT_DESCRIPTOR :: struct #packed {
@@ -317,7 +318,8 @@ interrupt_globals : struct {
 	tsc_frequency: int,
 	apic_crystal_frequency: int,
 	initial_cpu_index: int,
-	tss_descriptors: []TSS_DESCRIPTOR
+	tss_descriptors: []TSS_DESCRIPTOR,
+	ap_cores_released: bool
 }
 
 init_x2_apic :: proc(temp_buffer: []u8) {
@@ -354,7 +356,6 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 	out_byte(0x21, 0xFF)
 	out_byte(0xA1, 0xFF)
 	local_id := u32(read_msr(APIC_LOCAL_ID_REGISTER))
-	kprint(fmt.bprintfln(temp_buffer, "local apic id is %X", local_id))
 
 	// guess and check. Where is the RSDP table? it can be at some unknown location within 2 ranges and I need to find it.
 	edba_ptr := cast([^][16]u8)(uintptr(((cast(^u16)uintptr(0x40E))^))<<4)
@@ -843,6 +844,7 @@ page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_
 		 "	error code = ", error_code, "\n",
 		 "	faulting rip = ", rawptr(faulting_rip), "\n",
 	)
+	debug_print_faulting_rip_location("#PF ", error_code, rawptr(faulting_rip))
 
 	hcf()
 
@@ -851,8 +853,8 @@ page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_
 }
 
 page_fault_interrupt_entry :: proc "naked" () -> ! {
-	(asm ()  [#volatile, #preserve %rax]{
-		#byte 0x50 // push %rax
+	(asm ()  [#volatile, #preserve %rax, #align_stack]{
+		push %rax
 		mov %rax, %cr2
 	})()
 	interrupt_save_everything()
@@ -863,19 +865,16 @@ page_fault_interrupt_entry :: proc "naked" () -> ! {
 	})()
 	page_fault_interrupt_body(error_code, fault_virtual_address, faulting_rip)
 	interrupt_restore_everything()
-	(asm ()  [#volatile, #preserve %rax]{
-		#byte 0x58 // pop %rax
-		#byte 0x48 // add %rsp, 8
-		#byte 0x83
-		#byte 0xc4
-		#byte 0x08
+	(asm ()  [#volatile, #preserve %rax, #align_stack]{
+		pop %rax
+		add %rsp, 8
 	})()
 	iretq()
 }
 
 gp_interrupt_entry :: proc "naked" () -> ! {
-	(asm ()  [#volatile, #preserve %rax]{
-		#byte 0x50 // push %rax
+	(asm ()  [#volatile, #preserve %rax, #align_stack]{
+		push %rax
 	})()
 	interrupt_save_everything()
 	error_code, faulting_rip := (asm () -> (error_code: u64, faulting_rip: rawptr) [#volatile, #preserve %rax]{
@@ -884,24 +883,25 @@ gp_interrupt_entry :: proc "naked" () -> ! {
 	})()
 	general_protection_fault_interrupt_body(error_code, faulting_rip)
 	interrupt_restore_everything()
-	(asm ()  [#volatile, #preserve %rax]{
-		#byte 0x58 // pop %rax
-		#byte 0x48 // add %rsp, 8
-		#byte 0x83
-		#byte 0xc4
-		#byte 0x08
+	(asm ()  [#volatile, #preserve %rax, #align_stack]{
+		pop %rax
+		add %rsp, 8
 	})()
 	iretq()
 }
 
-general_protection_fault_interrupt_body :: proc "contextless" (error_code: u64, faulting_rip: rawptr) {
+debug_print_faulting_rip_location :: proc "contextless" (prefix: string, error_code: u64, faulting_rip: rawptr) {
 	faulting_rip_uintptr := uintptr(faulting_rip)
 	for procedure, index in all_procs {
 		if (index == len(all_procs) - 1) || (uintptr(procedure.address) <= faulting_rip_uintptr && faulting_rip_uintptr < uintptr(all_procs[index + 1].address)) {
-			kprint_exclusive("#GP encountered. Error code ", error_code, " at addr ", faulting_rip, ", probably in: ", procedure.name, "\n")
+			kprint_exclusive(prefix, "encountered. Error code ", error_code, " at addr ", faulting_rip, ", probably in: ", procedure.name, "\n")
 			break
 		}
 	}
+}
+
+general_protection_fault_interrupt_body :: proc "contextless" (error_code: u64, faulting_rip: rawptr) {
+	debug_print_faulting_rip_location("#GP ", error_code, faulting_rip)
 	// I don't really know how to handle GP faults so, fuck it
 	hcf()
 
@@ -1002,9 +1002,9 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 		.trap,
 	})
 
-	// wait for the bootstrap core to finalize the kernel heap. Before this we don't have a dynamic allocator
+	// wait for the bootstrap core to finish its setup
 
-	for !intrinsics.atomic_load(&kallocator_globals.flags).page_allocator_initialized {
+	for !intrinsics.atomic_load(&interrupt_globals.ap_cores_released) {
 		hlt()
 	}
 	if !((interrupt_globals.initial_cpu_index != 0 && cpu_index == 0) || (interrupt_globals.initial_cpu_index == 0 && cpu_index == 1)) {
@@ -1027,7 +1027,7 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 	start_of_user_data := uintptr(&_usermode_data_section_start)
 	start_of_kernel_rodata := uintptr(&_rodata_section_start)
 	// we'll map the user's address space above 4GB where we're past all the MMIO stuff.
-	user_text_addr := uintptr(1)<<32
+	user_text_addr :uintptr= MIN_USERMODE_ADDRESS
 	user_text_len := start_of_user_data - start_of_user_text
 	user_data_addr := user_text_addr + user_text_len
 	user_data_len := start_of_kernel_rodata - start_of_user_data
@@ -1086,22 +1086,8 @@ ap_cpu_start :: proc "contextless" (local_apic_id: u32) {
 	new_task.user_commandpage.value = command_page_virtual
 	new_task.page_table_base = new_page_table_root
 	interrupt_globals.per_core_info[get_cpu_index()].current_task = new_task
-	kprint_exclusive("We're good to go, boys\n")
-
-	insert_kernel_task_into_queue(kernel_heartbeat, kernel_page_root)
 
 	sysret_hatch(entry_point_offset + user_text_addr, transmute(u64)USERMODE_FLAGS, user_stack_end, command_page_virtual)
-}
-
-kernel_heartbeat :: proc "contextless" () {
-	context = kernel_default_context
-	for {
-		now := rdtsc()
-		kprintfln_exclusive("kernel heartbeat")
-		for rdtsc() < now + 15_000_000_000 {// approx 5 seconds
-			task_suspend()
-		}
-	}
 }
 
 rendezvous_with_other_cores :: proc "contextless" () {

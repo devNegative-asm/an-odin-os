@@ -1,5 +1,6 @@
 #+feature dynamic-literals
 package my_os
+import "core:strings"
 import "core:os"
 import "base:runtime"
 import "core:slice"
@@ -11,10 +12,10 @@ import "core:odin/parser"
 main :: proc() {
 	os.remove_all("kbuild")
 	os.make_directory("kbuild")
+	os.make_directory("kmount")
 	sources := os.read_directory_by_path("kernel", 0, context.allocator) or_else fmt.panicf("missing kernel dir")
 
 	kpckg := parser.collect_package("kernel") or_else fmt.panicf("parsing kernel")
-	
 	proc_info := os.open("kernel/proc_info.odin", {.Write, .Create, .Trunc}) or_else fmt.panicf("writing proc metadata")
 	os.write_string(proc_info, "package kernel\n")
 	os.write_string(proc_info, "KernelProcMetadata :: struct { address: rawptr, name:string }\n")
@@ -52,6 +53,7 @@ main :: proc() {
 		"build",
 		"kernel",
 		// "-bedrock",
+		"-lifetime-markers",
 		"-no-crt",
 		"-build-mode:obj",
 		"-target:freestanding_amd64_sysv",
@@ -94,17 +96,29 @@ main :: proc() {
 	// os.remove("os1.img")
 	// os.remove("os2.img")
 	// os.remove("os3.img")
-	if e != nil do fmt.panicf("%v", e)
-	if len(data) < (1<<20) {
-		exec({"truncate", "-s", "1M", "os.img"})
+	VFS_HARDDISK :: false
+	when VFS_HARDDISK {
+		exec({"truncate", "-s", "4G", "os.img"})
+		exec({"mkfs.ext4", "-F", "-b", "1024", "-E", "offset=33556480", "os.img", fmt.tprintf("%d", ((1<<23) - 65540) / 2)})
+		exec({"guestmount", "-a", "os.img", "-m", "/dev/sda2", "./kmount/"})
+	} else {
+		if len(data) < (1<<20) {
+			exec({"truncate", "-s", "1M", "os.img"})
+		}
 	}
+
 	QEMU_PATH := os.lookup_env_alloc("QEMU_PATH", context.allocator) or_else "qemu-system-x86_64"
 	cmd: []string = {
 		QEMU_PATH,
 		"-machine", "q35,accel=kvm,kernel-irqchip=split",
 		"-device", "intel-iommu,intremap=on,eim=on",
 		"-cpu", "Broadwell,x2apic=on,hle=off,rtm=off,enforce",
-		"-drive", "file=os.img,format=raw,if=ide",
+		"-drive", "id=hdd,file=os.img,format=raw,if=none",
+		"-device", "ide-hd,drive=hdd,bootindex=1",
+		// pick drive type
+		"-device", "qemu-xhci,id=xhci_bus", // swap `qemu-xhci` w/ `usb-ehci` for 2.0 `piix3-usb-uhci` for 1.1 uhci, or `pci-ohci` for 1.1 ohci
+		"-drive", "id=usbdev,file=testdrive.img,format=raw,if=none",
+		"-device", "usb-storage,drive=usbdev,bus=xhci_bus.0,port=1,bootindex=2",
 		"-serial", "stdio",
 		"-m", "8G",
 		"-no-reboot", "-no-shutdown",
@@ -121,7 +135,7 @@ main :: proc() {
 		stderr = os.stderr,
 	})
 	_, _ = os.process_wait(process)
-	fmt.println()
+	fmt.println(strings.join(cmd, " "))
 }
 
 exec :: proc(cmd: []string) {

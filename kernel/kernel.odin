@@ -5,6 +5,7 @@ import "core:mem"
 import "base:runtime"
 import "base:intrinsics"
 import "core:fmt"
+import "../page_allocator"
 
 BIOS_COLOR :: bit_field u8 {
 	foreground: u8 | 4,
@@ -112,11 +113,6 @@ AddressRange :: struct #packed {
 		_reserved: u32 | 28
 	}
 }
-RamRange :: struct {
-	min_addr: uintptr `fmt:"x"`,
-	length: uintptr `fmt:"x"`,
-}
-
 // these are assigned by the bootloader. Trust the process.
 vbe_ptr: ^VBE_CONTROLLER_INFO = auto_cast uintptr(0x500)
 vbe_mode_info: ^VBE_MODE_INFO_BLOCK = auto_cast uintptr(0x700)
@@ -373,14 +369,20 @@ _rodata_placeholder := 3
 
 @(link_section=".volatile_super")
 volatile_superpage: struct #align(1 << 21) #raw_union {
-	pages: [512][4096]u8,
+	components: struct {
+		sata_reserved: [0x4000]u8,
+		usb_reserved: [0xFC][0x1000]u8,
+	},
 	bytes: [2097152]u8,
 }
 #assert(align_of(type_of(volatile_superpage)) == size_of(volatile_superpage))
 
-@(export, link_name="kmain", link_section=".text.kmain")
-main :: proc "contextless" () {
+plain_ram_memory_ranges: [dynamic; 1024][]u8
+kernel_usable_virtual_memory_ranges: [dynamic; 1024][]u8
 
+
+@(export, link_name="kmain", link_section=".text.kmain")
+kmain :: proc "contextless" () {
 	//enable SSE
 	(asm() [#volatile, #clobber memory, #clobber %rdx] {
 		// set bits in CR4 to enable SSE instructions
@@ -428,7 +430,7 @@ main :: proc "contextless" () {
 	temporaries_buffer, temporaries_buffer_ok := heap_reserve_static(8192,4096)
 	assert(temporaries_buffer_ok)
 	temp_buffer := (cast([^]u8)temporaries_buffer)[:8192]
-	kprint(fmt.bprintfln(temp_buffer, "%#v", cpuid))
+	// kprint(fmt.bprintfln(temp_buffer, "%#v", cpuid))
 	init_x2_apic(temp_buffer)
 
 	BIOS_PIXELS[5] = {color = BIOS_COLOR_WHITE, char = 'Y'}
@@ -440,16 +442,6 @@ main :: proc "contextless" () {
 		mode_id := video_mode_ids[mode_index]
 		if mode_id == -1 do break
 		mode_info := mode_info_slots[mode_index]
-		kprint_exclusive(
-			"VBE[", mode_index,
-			"] id=", u16(mode_id),
-			" attr=", mode_info.mode_attributes,
-			" resolution=", mode_info.x_resolution, "x", mode_info.y_resolution,
-			" bpp=", mode_info.bits_per_pixel,
-			" model=", mode_info.memory_model,
-			" fb=", rawptr(uintptr(mode_info.phys_base_pointer)),
-			"\n",
-		)
 	}
 
 	kprint_exclusive("selected mode = ", vbe_mode_info.bits_per_pixel, "bpp, ", vbe_mode_info.x_resolution, " x ", vbe_mode_info.y_resolution, " px\n")
@@ -512,8 +504,7 @@ main :: proc "contextless" () {
 
 	kernel_heap_finalized = true
 
-	ram_memory_ranges: [dynamic; 1024]RamRange
-	kernel_heap_range: RamRange
+	kernel_heap_range: []u8
 
 	// We've got a couple address ranges we can use as general purpose ram. There's the area between the current kheap offset and the kernel stack (kernel stack is @ 0x10000000 - 16k to 0x10000000)
 	// then there's any ram part of that same address range that lies after the kernel stack (0x10000000+)
@@ -522,25 +513,17 @@ main :: proc "contextless" () {
 		if address_range_table[i].type == .MEMORY {
 			base := uintptr(address_range_table[i].addr)
 			length := uintptr(address_range_table[i].length)
-			
-			kprint_exclusive(fmt.bprintfln(temp_buffer, "found memory: %v", address_range_table[i]))
 
 			if base <= kernel_min_addr {
 				if base + length >= kernel_min_addr {
 					// add the remaining kheap
 					kheap_dynamic := kheap[kernel_heap_metadata.reserved_static:]
 					kheap_unused_base := uintptr(mem.align_forward(raw_data(kheap_dynamic), 4096))
-					kernel_heap_range = RamRange{
-						min_addr = kheap_unused_base,
-						length = 0x10000000 - 0x10000 - kheap_unused_base
-					}
+					kernel_heap_range = slice.bytes_from_ptr(auto_cast kheap_unused_base, auto_cast (0x10000000 - 0x10000 - kheap_unused_base))
 					// add the space (if any) beyond the kheap
 					space_beyond := mem.align_backward_int(int(base + length) - 0x10000000, 4096)
 					if space_beyond > 0 {
-						append(&ram_memory_ranges, RamRange{
-							min_addr = 0x10000000,
-							length = uintptr(space_beyond)
-						})
+						append(&plain_ram_memory_ranges, slice.bytes_from_ptr(rawptr(uintptr(0x10000000)), space_beyond))
 					} else {
 					}
 					continue
@@ -549,32 +532,33 @@ main :: proc "contextless" () {
 				}
 			}
 			// usable memory, just in some other location
-			append(&ram_memory_ranges, RamRange{
-				min_addr = base,
-				length = length
-			})
+			append(&plain_ram_memory_ranges, slice.bytes_from_ptr(auto_cast base, auto_cast length))
 		}
 	}
-	assert(kernel_heap_range != {})
-	kprint_exclusive(fmt.bprintfln(temp_buffer, "address ranges: %v", ram_memory_ranges[:]))
-	kprint_exclusive(fmt.bprintfln(temp_buffer, "kheap ram: %v", kernel_heap_range))
+	assert(kernel_heap_range != nil)
 	init_kernel_allocator(kernel_heap_range)
 	fill : u8 = 0x88
 	cls({r = fill})
 	context.allocator = kallocator_globals.kallocator
 	kernel_default_context = context
-	init_page_allocator(ram_memory_ranges[:])
-
-
-	//test it??
-	{
-		x := make([]int, 3)
-		y := make([]int, 5)
-		kprint_exclusive("x dat = ", rawptr(raw_data(x)), " and y dat = ", rawptr(raw_data(y)), "\n")
+	kallocator_globals._page_tree = {}
+	kallocator_globals._kernel_virtual_page_tree = {}
+	spin_lock_proc :: proc(lock: ^rawptr) {
+		spin_lock(auto_cast lock)
 	}
+	spin_unlock_proc :: proc(lock:^rawptr) {
+		spin_unlock(auto_cast lock)
+	}
+	// TODO: for devices that don't support 64 bit DMA and the volatile superpage is too small, we need to reserve ram under 4GiB to allocate for them.
+	page_allocator.init_page_allocator(&kallocator_globals._page_tree, plain_ram_memory_ranges[:], spin_lock_proc, spin_unlock_proc)
 
-	// Now we have multiple RAM ranges. Only the one adjacent to kheap is mapped though. If we want to use other ranges, we need to map them first.
+	// we're giving the kernel a dedicated 4GiB of virtual memory outside its identity mapping.
+	virtual_range: [1][]u8 = {slice.bytes_from_ptr(rawptr(uintptr(1 << 32)), 1 << 32)}
+	page_allocator.init_page_allocator(&kallocator_globals._kernel_virtual_page_tree, virtual_range[:], spin_lock_proc, spin_unlock_proc)
 
+	kallocator_globals.page_allocator_initialized = true
+	rsp := estimate_rsp()
+	init_usb(uintptr(rsp))
 
 	last_reported_tick: u64 = 0
 
@@ -624,6 +608,8 @@ main :: proc "contextless" () {
 		hlt()
 	}
 	kprint_exclusive("made it past kb setup\n")
+
+	interrupt_globals.ap_cores_released = true
 	for {
 		hlt()
 		// input mouse & keyboard handling. Without the lock, we might be racing with the interrupt handler

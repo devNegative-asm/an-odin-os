@@ -1,5 +1,6 @@
 package kernel
 
+import "base:intrinsics"
 import "core:mem"
 import "core:slice"
 KernelTask :: struct {
@@ -10,8 +11,59 @@ KernelTask :: struct {
 	stack_was_allocated: bool,
 	blocked_user_task: ^UserTask
 }
+YmmRegister :: struct #raw_union {
+	b64x4: [4]f64,
+	b32x8: [8]f32,
+}
+#assert(size_of(YmmRegister) == 32)
+UserTaskRegisterFile :: struct {
+	padding: [0x160]u8 `fmt:"-"`,
+	ymm0: YmmRegister `fmt:"-"`,
+	ymm1: YmmRegister `fmt:"-"`,
+	ymm2: YmmRegister `fmt:"-"`,
+	ymm3: YmmRegister `fmt:"-"`,
+	ymm4: YmmRegister `fmt:"-"`,
+	ymm5: YmmRegister `fmt:"-"`,
+	ymm6: YmmRegister `fmt:"-"`,
+	ymm7: YmmRegister `fmt:"-"`,
+	ymm8: YmmRegister `fmt:"-"`,
+	ymm9: YmmRegister `fmt:"-"`,
+	ymm10: YmmRegister `fmt:"-"`,
+	ymm11: YmmRegister `fmt:"-"`,
+	ymm12: YmmRegister `fmt:"-"`,
+	ymm13: YmmRegister `fmt:"-"`,
+	ymm14: YmmRegister `fmt:"-"`,
+	ymm15: YmmRegister `fmt:"-"`,
+	r15: u64 `fmt:"x"`,
+	r14: u64 `fmt:"x"`,
+	r13: u64 `fmt:"x"`,
+	r12: u64 `fmt:"x"`,
+	r11: u64 `fmt:"x"`,
+	r10: u64 `fmt:"x"`,
+	r9: u64 `fmt:"x"`,
+	r8: u64 `fmt:"x"`,
+	rdi: u64 `fmt:"x"`,
+	rsi: u64 `fmt:"x"`,
+	rbp: u64 `fmt:"x"`,
+	rbx: u64 `fmt:"x"`,
+	rdx: u64 `fmt:"x"`,
+	rcx: u64 `fmt:"x"`,
+	rax: u64 `fmt:"x"`,
+	rip: u64 `fmt:"x"`,
+	cs: u64 `fmt:"x"`,
+	rflags: u64 `fmt:"x"`,
+	rsp: u64 `fmt:"x"`,
+	ss: u64 `fmt:"x"`,
+}
+UserTaskInterruptStack :: struct #raw_union {
+	blob: [1024]u8,
+	register_file: UserTaskRegisterFile
+}
+#assert(size_of(intrinsics.type_field_type(UserTaskInterruptStack, "blob")) == 1024)
+#assert(size_of(UserTaskRegisterFile) == 1024)
+#assert(size_of(UserTaskInterruptStack) == 1024)
 UserTask :: struct {
-	interrupt_stack: [1024]u8,
+	interrupt_stack: UserTaskInterruptStack,
 	page_table_base: ^PageMapLevel4,
 	user_commandpage: struct #raw_union {
 		value: uintptr,

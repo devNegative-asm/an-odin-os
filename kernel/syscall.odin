@@ -1,13 +1,12 @@
 package kernel
 
 import "core:slice"
-import "core:mem"
 import "base:intrinsics"
 USERMODE_FLAGS :: RFlags{
 	.reserved_must_be_1,
 	.interrupt,
 }
-
+MIN_USERMODE_ADDRESS :: (1 << 33)
 // sysret pseudo-code
 //  CS = *(gdt + (IA32_STAR_MSR.high & 0xfffc) + 16)
 //  SS = *(gdt + (IA32_STAR_MSR.high & 0xfffc) + 8)
@@ -174,7 +173,7 @@ syscall_entry_phase_3 :: proc "contextless" (user_stack: uintptr, user_rip: uint
 valid_user_address :: proc(#any_int address: i64) -> bool {
 	canonical := (address << 16) >> 16
 	address_bits := ((1 << 48) - 1) & address
-	return address == canonical && address_bits >= (1 << 32)
+	return address == canonical && address_bits >= MIN_USERMODE_ADDRESS
 }
 valid_user_slice :: proc {
 	valid_user_slice_explicit,
@@ -395,8 +394,8 @@ usermode_code :: proc "contextless" () {
 		pending = true,
 	}, .Release)
 	syscommands.commands[1].data1 = u64(transmute(u32)Color{r = 255, g = 255})
-	syscommands.commands[1].data2 = transmute(u64)RectBoundsX{50, 60}
-	syscommands.commands[1].data3 = transmute(u64)RectBoundsY{50, 600}
+	syscommands.commands[1].data2 = transmute(u64)RectBoundsX{50, 1000}
+	syscommands.commands[1].data3 = transmute(u64)RectBoundsY{600, 620}
 	intrinsics.atomic_store_explicit(&syscommands.commands[1].header, {
 		opcode = .DRAW_RECT,
 		complete = false,
@@ -425,7 +424,7 @@ usermode_code :: proc "contextless" () {
 	syscommands.commands[0].data3 = transmute(u64)RectBoundsY{50, 60}
 	*/
 	// periodically heartbeat
-	for {
+	if false do for {
 		syscommands.commands[0].data1 = transmute(u64)raw_data(usermode_test_string)
 		syscommands.commands[0].data2 = transmute(u64)len(usermode_test_string)
 		intrinsics.atomic_store_explicit(&syscommands.commands[0].header, {

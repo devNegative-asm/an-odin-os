@@ -1,8 +1,7 @@
 package kernel
 
+import "../page_allocator"
 import "base:intrinsics"
-import "core:mem"
-import "core:slice"
 import "base:runtime"
 import "core:mem/tlsf"
 
@@ -11,17 +10,32 @@ kallocator_globals: struct {
 	_backing_allocator_data: tlsf.Allocator,
 	_backing_allocator: runtime.Allocator,
 	_lock: Spinlock,
-	_page_tree: PageRangeTree,
+	_page_tree: page_allocator.Page_Range_Tree,
+	_kernel_virtual_page_tree: page_allocator.Page_Range_Tree,
 	using flags: bit_field u64 {
 		kallocator_initialized: bool|1,
 		page_allocator_initialized: bool|1,
 	}
 }
 
+VirtualPhysicalPagesPair :: struct {
+	physical: struct #raw_union {
+		uintptr: uintptr,
+		rawptr: rawptr,
+		u64: u64,
+	},
+	virtual: struct #raw_union {
+		uintptr: uintptr,
+		rawptr: rawptr,
+		u64: u64,
+	},
+	log2_page_size: u64,
+}
+
 // I guess this thing has a limit of a 32 bit address space, so 4GB+ buffers. sad.
 // It can work with the kernel's ~254MB identity mapped heap though.
-init_kernel_allocator :: proc(backing_buffer: RamRange) {
-	err := tlsf.init_from_buffer(&kallocator_globals._backing_allocator_data, slice.bytes_from_ptr(auto_cast backing_buffer.min_addr, auto_cast backing_buffer.length))
+init_kernel_allocator :: proc(backing_buffer: []u8) {
+	err := tlsf.init_from_buffer(&kallocator_globals._backing_allocator_data, backing_buffer)
 	assert(err == .None)
 	kallocator_globals._backing_allocator = tlsf.allocator(&kallocator_globals._backing_allocator_data)
 	kallocator_globals.kallocator = {
@@ -45,212 +59,33 @@ init_kernel_allocator :: proc(backing_buffer: RamRange) {
 	kallocator_globals.kallocator_initialized = true
 }
 
-
-// we could "theoretically" support up to 2^48 address bits, 256TB. (Not really, but let's go with it for now.)
-// Cutting off the 12 offset bits, that's 36 bits for the page. 
-// A cache line fits 512 bits. So each leaf "chunk" can be 9 bits. 27 bits remain.
-// We can mark a range with fully free (0), fully used (3), or subdivide it (1)
-// so each higher level is 1024 bits + some allocation used for subdivisions.
-
-PageRangeTree :: struct {
-	root: PageRangeTreeL3,
-	lock: Spinlock
-}
-PageNodeStatus :: enum u8 {
-	FREE = 0,
-	SPLIT = 1,
-	FULL = 3,
-}
-PageRangeTreeL3 :: struct {
-	alloc_bits: [16]u64,
-	splits: [dynamic]^PageRangeTreeL2, //index this with up to 9 bits
-}
-PageRangeTreeL2 :: struct {
-	alloc_bits: [16]u64,
-	splits: [dynamic]^PageRangeTreeL1, //index this with up to 9 bits
-}
-PageRangeTreeL1 :: struct {
-	alloc_bits: [16]u64,
-	splits: [dynamic]^PageRangeTreeLeaf, //index this with up to 9 bits
-}
-PageRangeTreeLeaf :: struct {
-	alloc_bits: [8]u64 //index this with the last 9 bits
-}
-
-init_page_allocator :: proc(ranges: []RamRange) {
-	kallocator_globals._page_tree.root.alloc_bits = 0xffffffffffffffff
-	for range in ranges {
-		assert(range.min_addr & 0xfff == 0)
-		assert(range.length & 0xfff == 0)
-		page_base := range.min_addr >> 12
-		page_length := range.length >> 12
-
-		_init_page_tree_free_range(&kallocator_globals._page_tree.root, page_base, page_base + page_length, 27)
-	}
-	kallocator_globals.page_allocator_initialized = true
-}
-
-
-_scan_for_split_index :: proc(bits: ^[16]u64, index: uintptr) -> (split_index: int) {
-	for i :uintptr= 0; i < index; i += 1 {
-		index := i >> 5
-		mask_shift := 2*(i & 0x1f)
-		was := (bits[index] >> mask_shift) & 0x03
-		if was == 1 {
-			split_index += 1
-		}
-	}
-	return
-}
-
-_rec_free_tree :: proc(tree: ^$T) {
-	when T == PageRangeTreeLeaf {
-		free(tree)
-	} else {
-		for split in tree.splits {
-			_rec_free_tree(split)
-		}
-		delete(tree.splits)
-		free(tree)
-	}
-}
-
-_init_page_tree_free_range :: proc(root: ^$T, start, end: uintptr, shift: uintptr) {
-	LEVEL_DOWN ::
-		PageRangeTreeL2 when T == PageRangeTreeL3 else
-		PageRangeTreeL1 when T == PageRangeTreeL2 else
-		PageRangeTreeLeaf when T == PageRangeTreeL1 else int
-
-	when T != PageRangeTreeLeaf {
-		#assert(LEVEL_DOWN != int)
-		if start == end {
-			return
-		}
-		aligned_start := mem.align_forward_uintptr(start, 1<<shift)
-		aligned_end := mem.align_backward_uintptr(end, 1<<shift)
-
-		if aligned_start > aligned_end {
-			i := start >> shift
-			index := i >> 5
-			mask_shift := 2*(i & 0x1f)
-			was := (root.alloc_bits[index] >> mask_shift) & 0x03
-			dyn_index := _scan_for_split_index(&root.alloc_bits, i)
-			if was == 3 {
-				lower := new(LEVEL_DOWN)
-				lower.alloc_bits = 0xffffffffffffffff
-				root.alloc_bits[index] = (root.alloc_bits[index] & ~(0b11 << mask_shift)) | (0b01 << mask_shift)
-				inject_at(&root.splits, dyn_index, lower)
-				_init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), end - (i << shift), shift - 9)
-			} else if was == 1 {
-				_init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), end - (i << shift), shift - 9)
-			}
-			return
-		}
-
-		for i := aligned_start>>shift; i < aligned_end>>shift; i+= 1 {
-			index := i >> 5
-			mask_shift := 2*(i & 0x1f)
-			was := (root.alloc_bits[index] >> mask_shift) & 0x03
-			if was == 1 {
-				dyn_index := _scan_for_split_index(&root.alloc_bits, i)
-				_rec_free_tree(root.splits[dyn_index])
-				ordered_remove(&root.splits, dyn_index)
-			}
-			root.alloc_bits[index] &= ~(0b11 << mask_shift)
-		}
-
-		if aligned_start != start {
-			i := start >> shift
-			index := i >> 5
-			mask_shift := 2*(i & 0x1f)
-			was := (root.alloc_bits[index] >> mask_shift) & 0x03
-			dyn_index := _scan_for_split_index(&root.alloc_bits, i)
-			if was == 3 {
-				lower := new(LEVEL_DOWN)
-				lower.alloc_bits = 0xffffffffffffffff
-				root.alloc_bits[index] = (root.alloc_bits[index] & ~(0b11 << mask_shift)) | (0b01 << mask_shift)
-				inject_at(&root.splits, dyn_index, lower)
-				_init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), aligned_start - (i << shift), shift - 9)
-			} else if was == 1 {
-				_init_page_tree_free_range(root.splits[dyn_index], start - (i << shift), aligned_start - (i << shift), shift - 9)
-			}
-		}
-
-		if aligned_end != end {
-			i := aligned_end >> shift
-			index := i >> 5
-			mask_shift := 2*(i & 0x1f)
-			was := (root.alloc_bits[index] >> mask_shift) & 0x03
-			dyn_index := _scan_for_split_index(&root.alloc_bits, i)
-			if was == 3 {
-				lower := new(LEVEL_DOWN)
-				lower.alloc_bits = 0xffffffffffffffff
-				root.alloc_bits[index] = (root.alloc_bits[index] & ~(0b11 << mask_shift)) | (0b01 << mask_shift)
-				inject_at(&root.splits, dyn_index, lower)
-				_init_page_tree_free_range(root.splits[dyn_index], aligned_end - (i << shift), end - (i << shift), shift - 9)
-			} else if was == 1 {
-				_init_page_tree_free_range(root.splits[dyn_index], aligned_end - (i << shift), end - (i << shift), shift - 9)
-			}
-		}
-	} else {
-		if start == end {
-			return
-		}
-		for i := max(0, start); i < min(end, 512); i += 1 {
-			index := i >> 6
-			root.alloc_bits[index] &= ~(1<<(i & 0x3f))
-		}
-	}
-}
-
 alloc_single_page :: proc() -> (page_base: rawptr, success: bool) {
-	spin_lock_guard(&kallocator_globals._page_tree.lock)
-	res, ok := _alloc_page_rec(&kallocator_globals._page_tree.root, 27)
-	return rawptr(res << 12), ok
+	return page_allocator.alloc_single_page(&kallocator_globals._page_tree)
 }
 
-_alloc_page_rec :: proc(tree: ^$T, $shift: uintptr) -> (res: uintptr, success: bool) {
-	LEVEL_DOWN ::
-		PageRangeTreeL2 when T == PageRangeTreeL3 else
-		PageRangeTreeL1 when T == PageRangeTreeL2 else
-		PageRangeTreeLeaf when T == PageRangeTreeL1 else int
-	when T != PageRangeTreeLeaf {
-		for &bits, index in tree.alloc_bits {
-			if bits != 0xffffffffffffffff {
-				n := uintptr(intrinsics.count_trailing_ones(bits))
-				if n%2 == 0 {
-					bits |= (1 << n)
-					lower := new(LEVEL_DOWN)
-					inject_at(&tree.splits, 0, lower)
-				}
-				sub, sub_ok := _alloc_page_rec(tree.splits[0], shift - 9)
-				assert(sub_ok)
-				val := ((uintptr(index) * 32 + n / 2) << shift) + sub
-				if tree.splits[0].alloc_bits == 0xffffffffffffffff {
-					_rec_free_tree(tree.splits[0])
-					ordered_remove(&tree.splits, 0)
-					bits |= (1 << n)
-				}
-				return val, true
-			}
-		}
-		return {}, false
-	} else {
-		#assert(shift == 0)
-		for &bits, index in tree.alloc_bits {
-			if bits != 0xffffffffffffffff {
-				n := uintptr(intrinsics.count_trailing_ones(bits))
-				bits |= (1 << n)
-				return uintptr(index) * 64 + n, true
-			}
-		}
-		return {}, false
+alloc_2_exp_n_pages :: proc(log_2_page_count: u64) -> (page_base: rawptr, success: bool) {
+	return page_allocator.alloc_2_exp_n_pages(&kallocator_globals._page_tree, log_2_page_count)
+}
+
+free_single_page :: proc(page_base: rawptr) -> (error: runtime.Allocator_Error) {
+	return page_allocator.free_single_page(&kallocator_globals._page_tree, page_base)
+}
+
+free_2_exp_n_pages :: proc(page_base: rawptr, log_2_page_count: u64) -> (error: runtime.Allocator_Error) {
+	return page_allocator.free_2_exp_n_pages(&kallocator_globals._page_tree, page_base, log_2_page_count)
+}
+
+// does not update page tables. you do that yourself. If you're requested a weird size, then LOL
+allocate_virtual_physical_pair :: proc(log2_page_size: u64) -> (pages: VirtualPhysicalPagesPair, error: runtime.Allocator_Error) {
+	success: bool
+	pages.log2_page_size = 1 << log2_page_size
+	pages.physical.rawptr, success = page_allocator.alloc_2_exp_n_pages(&kallocator_globals._page_tree, log2_page_size)
+	if !success {
+		return pages, .Out_Of_Memory
 	}
-}
-
-free_single_page :: proc(page_base: rawptr) {
-	base := uintptr(page_base)
-	assert(base % 0x1000 == 0)
-	spin_lock_guard(&kallocator_globals._page_tree.lock)
-	_init_page_tree_free_range(&kallocator_globals._page_tree.root, base >> 12, (base >> 12) + 1, 27)
+	pages.virtual.rawptr, success = page_allocator.alloc_2_exp_n_pages(&kallocator_globals._kernel_virtual_page_tree, log2_page_size)
+	if !success {
+		return pages, .Out_Of_Memory
+	}
+	return pages, .None
 }

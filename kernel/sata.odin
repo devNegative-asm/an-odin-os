@@ -1,5 +1,6 @@
 package kernel
 
+import "core:fmt"
 import "base:runtime"
 import "base:intrinsics"
 // the sata driver in sataloader.asm is entirely vibe coded and I don't really trust it to do anything more than load the kernel. I'll put my ACTUAL sata implementation here an maybe call it instead of using sataloader at some point in the future
@@ -600,6 +601,7 @@ init_sata :: proc "contextless" () {
 				addr.offset = 0xC
 				header_offset_c := transmute(PCIHeaderOffsetC)read_pci(addr)
 				header_type := header_offset_c.header_type & 0x7f
+				addr.offset = 0
 				if header_offset_c.header_type & 0x80 != 0x80 {
 					// not multi-function
 					function_limit = 1
@@ -610,6 +612,22 @@ init_sata :: proc "contextless" () {
 					// we have found a usable sata device.
 				} else {
 					// there's other stuff like vga and ethernet, but we're not doing that yet.
+					if header_offset_8.class_code == 0x0C && header_offset_8.subclass == 0x03 {
+						// USB devices
+						switch header_offset_8.prog_if {
+							case 0x00:
+								append(&usb_globals.uhci_controllers, UsbController{pci_address = addr})
+							case 0x10:
+								append(&usb_globals.ohci_controllers, UsbController{pci_address = addr})
+							case 0x20:
+								append(&usb_globals.ehci_controllers, UsbController{pci_address = addr})
+							case 0x30:
+								append(&usb_globals.xhci_controllers, UsbController{pci_address = addr})
+							case 0xFE:
+								append(&usb_globals.usb_devices, UsbController{pci_address = addr})
+						}
+					}
+					kprint_exclusive("found a PCI header class #",header_offset_8.class_code, " subclass #", header_offset_8.subclass, " prog_if=", header_offset_8.prog_if, "\n")
 					continue
 				}
 				// not supporting bridges yet.
@@ -621,7 +639,7 @@ init_sata :: proc "contextless" () {
 				command_and_status.command.memory_space = true
 				command_and_status.command.bus_master = true
 				write_pci(addr, transmute(u32)command_and_status)
-				
+
 				addr.offset = 0x24
 				bar5 := read_pci(addr)
 				if bar5 == 0xFFFFFFFF || (bar5 & 1) != 0 || bar5 == 0 do continue
