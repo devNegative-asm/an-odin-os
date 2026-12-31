@@ -633,6 +633,9 @@ kmain :: proc "contextless" () {
 				}
 			}
 		}
+		for &controller in usb_globals.xhci_controllers {
+			usb_poll(&controller)
+		}
 	}
 }
 

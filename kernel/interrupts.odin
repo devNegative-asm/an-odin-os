@@ -587,7 +587,6 @@ init_x2_apic :: proc(temp_buffer: []u8) {
 	set_interrupt_gate(VC_VECTOR, vc_interrupt_entry, 0)
 	set_interrupt_gate(SX_VECTOR, sx_interrupt_entry, 0)
 
-	
 	set_interrupt_gate(PF_VECTOR, page_fault_interrupt_entry, 0)
 	set_interrupt_gate(GP_VECTOR, gp_interrupt_entry, 0)
 	set_interrupt_gate(PS2_KEYBOARD_VECTOR, keyboard_interrupt_entry, 0)
@@ -811,6 +810,7 @@ FakeFunctionAddr :: bit_field u64 {
 	reserved_one: u8 | 1,
 	reserved_zero: u32 | 31,
 }
+
 page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_address: rawptr, register_file: ^TaskRegisterFile) {
 	PageFaultErrorCode :: bit_field u64 {
 		page_was_present: bool | 1,
@@ -823,42 +823,7 @@ page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_
 		shadow_stack: bool | 1,
 	}
 	error := transmute(PageFaultErrorCode)error_code
-	// funny idea: allow the user mode program to simply "call" a kernel function by calling an address out of bounds of what the user can access
 	faulting_rip := u64(register_file.rip)
-	if error.fault_was_in_user_mode && error.instruction_fetch {
-		fake_function := transmute(FakeFunctionAddr)faulting_rip
-		if fake_function.reserved_zero == 0 && fake_function.reserved_one == 1 && fake_function.fake_function_magic == 0x4A {
-			checksum_bytes := transmute([8]u8Hex)faulting_rip
-			checksum :u8Hex= 0
-			for ck in checksum_bytes {
-				checksum ~= ck
-			}
-			if checksum == 0x99 {
-				user_stack_pointer := register_file.rsp
-				if valid_user_slice_explicit(user_stack_pointer, 8) && user_stack_pointer % 8 == 0 {
-					return_address := (transmute(^u64)user_stack_pointer)^
-					register_file.rip = return_address
-					register_file.rsp += 8
-
-					switch fake_function.function {
-						case 0:
-							arg_base := register_file.rdi
-							arg_len := register_file.rsi
-							str := ((transmute([^]u8)arg_base)[:arg_len])
-							if valid_user_slice(str) {
-								kprint(cast(string)str)
-							} else {
-								register_file.rax = u64(SysErrorCode.INVALID_RANGE)
-							}
-							return
-						case:
-							register_file.rax = u64(SysErrorCode.INVALID_OPCODE)
-					}
-				}
-			}
-		}
-	}
-
 	kprint_exclusive("page fault. attempting to handle\n")
 	if (!error.fault_was_in_user_mode) && (!error.page_was_present) && (!kernel_heap_finalized) {
 		// the fault might have been in a BIOS reserved address range that we simply hadn't mapped yet.
@@ -874,6 +839,23 @@ page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_
 		assert(fault_was_on_bios_addr_range)
 		identity_map_page(u64(fault_addr)>>12, .WRITE_BACK, allow_execute = false)
 		return
+	} else if !error.fault_was_in_user_mode {
+		// probably a fault in a syscall. free pending stuff, then return with an error code.
+		context = kernel_default_context
+		current_task := interrupt_globals.per_core_info[get_cpu_index()].current_task.(^KernelTask)
+		free_ll := current_task.free_on_fault
+		for free_ll != nil {
+			free(free_ll.pointer)
+			old_link := free_ll
+			free_ll = free_ll.next
+			free(old_link)
+		}
+		intrinsics.atomic_store(&current_task.blocked_user_task.user_commandpage.pointer.commands[current_task.syscall_index].header, {
+			status = .PAGE_FAULT,
+			pending = false,
+			complete = true
+		})
+		syscall_exit_phase_4()
 	}
 	kprint_exclusive("Page fault ", fault_virtual_address, "\n"+
 		" page_was_present = ", error.page_was_present, "\n"+

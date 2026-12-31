@@ -187,7 +187,6 @@ locate_edge_page_table_entry_of_addr_rawptr :: proc "contextless" (addr: rawptr)
 	return &level_1.entries[address.level1]
 }
 
-
 CachingSetting :: enum {
 	WRITE_BACK,
 	WRITE_THROUGH,

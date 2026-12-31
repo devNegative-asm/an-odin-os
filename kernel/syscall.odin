@@ -58,6 +58,8 @@ SysErrorCode :: enum u32 {
 	TIMEOUT,
 	EXTERNAL_ERROR,
 	RETRY,
+	PAGE_FAULT,
+	OUT_OF_MEMORY,
 }
 SysOpcode :: enum u32 {
 	PRINT_STRING,
@@ -115,6 +117,8 @@ syscall_entry_phase_2 :: proc "contextless" (user_stack: uintptr, user_rip: uint
 	// let's create one.
 	per_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
 	user_task := per_core_info.current_task.(^UserTask)
+	user_task.syscall_user_rip = user_rip
+	user_task.syscall_user_stack = user_stack
 	kernel_task, kernel_task_alloc_error := new(KernelTask)
 	// flag all syscalls as having failed
 	if kernel_task_alloc_error != .None {
@@ -150,21 +154,44 @@ syscall_entry_phase_2 :: proc "contextless" (user_stack: uintptr, user_rip: uint
 	kernel_task.stack_was_allocated = true
 	per_core_info.current_task = kernel_task
 	// now I guess we need to execute that
-	(asm(new_stack: u64, user_stack: uintptr, user_rip: uintptr) [#align_stack, #volatile] {
+	(asm(new_stack: u64) [#align_stack, #volatile] {
 		mov %rsp, new_stack
-		mov %rdi, user_stack
-		mov %rsi, user_rip
 		call syscall_entry_phase_3
-	})(kernel_task.stack_pointer, user_stack, user_rip)
+	})(kernel_task.stack_pointer)
 
 }
-syscall_entry_phase_3 :: proc "contextless" (user_stack: uintptr, user_rip: uintptr) {
+syscall_entry_phase_3 :: proc "contextless" () {
 	context = kernel_default_context
-	syscall_body(user_stack, user_rip)
+	syscall_body()
+	syscall_exit_phase_4()
+}
+
+syscall_exit_phase_4 :: proc "contextless" () {
 	per_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
 	task := per_core_info.current_task.(^KernelTask)
+	user_task := task.blocked_user_task
+	user_stack := user_task.syscall_user_stack
+	user_rip := user_task.syscall_user_rip
+	// I want to free task.stack_start, but freeing it could trash the stack before it returns. Swap to the user task's interrupt stack for scratch space just to do that.
+	(asm(interrupt_stack: uintptr, kernel_task: ^KernelTask, user_stack, user_rip: uintptr) [#volatile, #align_stack] {
+		mov %rdi, kernel_task
+		mov %rsi, user_stack
+		mov %rdx, user_rip
+		mov %rsp, interrupt_stack
+		call syscall_exit_phase_5
+	})(
+		uintptr(raw_data(user_task.interrupt_stack.blob[:])) + uintptr(len(user_task.interrupt_stack.blob)),
+		task,
+		user_stack,
+		user_rip,
+	)
+}
+
+syscall_exit_phase_5 :: proc "contextless" (task: ^KernelTask, user_stack, user_rip: uintptr) {
+	context = kernel_default_context
 	free(task.stack_start)
 	user_task := task.blocked_user_task
+	per_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
 	per_core_info.current_task = user_task
 	free(task)
 	sysret_hatch(user_rip, transmute(u64)USERMODE_FLAGS, user_stack, 0)
@@ -192,11 +219,13 @@ valid_user_slice_explicit :: proc "contextless" (#any_int address: i64, #any_int
 	return length == 0 || (valid_user_address(address) && length > 0 && length < (1 << 48) && valid_user_address(i64(end_addr)) && !overflowed)
 }
 
-syscall_body :: proc (user_stack, user_rip: uintptr) {
+syscall_body :: proc () {
 	my_core_info := &interrupt_globals.per_core_info[get_cpu_index()]
-	command_page := my_core_info.current_task.(^KernelTask).blocked_user_task.user_commandpage.pointer
-	for &cmd_write_target in command_page.commands {
+	kernel_task := my_core_info.current_task.(^KernelTask)
+	command_page := kernel_task.blocked_user_task.user_commandpage.pointer
+	for &cmd_write_target, syscall_index in command_page.commands {
 		command := cmd_write_target
+		kernel_task.syscall_index = syscall_index
 		header := command.header
 		if header.pending {
 			if header.reserved != 0 {
@@ -213,15 +242,47 @@ syscall_body :: proc (user_stack, user_rip: uintptr) {
 			switch header.opcode {
 				case .PRINT_STRING:
 					string_data := (transmute([^]u8)command.data1)[:command.data2]
-					if valid_user_slice(string_data) {
-						kprint(transmute(string)string_data)
-						intrinsics.atomic_store_explicit(&cmd_write_target.header, success_header, .Release)
-					} else {
+					if !valid_user_slice(string_data) {
 						header.pending = false
 						header.complete = true
 						header.status = .INVALID_RANGE
 						intrinsics.atomic_store_explicit(&cmd_write_target.header, header, .Release)
+						continue
 					}
+					if len(string_data) >= 16000 {
+						header.pending = false
+						header.complete = true
+						header.status = .OUT_OF_MEMORY
+						intrinsics.atomic_store_explicit(&cmd_write_target.header, header, .Release)
+						continue
+					}
+					fof :^FreeOnFaultList= new(FreeOnFaultList)
+					if fof == nil {
+						header.pending = false
+						header.complete = true
+						header.status = .OUT_OF_MEMORY
+						intrinsics.atomic_store_explicit(&cmd_write_target.header, header, .Release)
+						continue
+					}
+					fof.next = kernel_task.free_on_fault
+					kernel_task.free_on_fault = fof
+					buffer := make([]u8, len(string_data))
+					if buffer == nil {
+						kernel_task.free_on_fault = fof.next
+						free(fof)
+						header.pending = false
+						header.complete = true
+						header.status = .OUT_OF_MEMORY
+						intrinsics.atomic_store_explicit(&cmd_write_target.header, header, .Release)
+						continue
+					}
+					fof.pointer = raw_data(buffer)
+					copy(buffer[:], string_data)
+					kprint_exclusive(transmute(string)buffer)
+					kernel_task.free_on_fault = fof.next
+					free(fof)
+					delete(buffer)
+					intrinsics.atomic_store_explicit(&cmd_write_target.header, success_header, .Release)
 				case .DRAW_RECT:
 					color := transmute(Color)u32(command.data1)
 					horiz := transmute(RectBoundsX)command.data2
@@ -266,16 +327,14 @@ syscall_body :: proc (user_stack, user_rip: uintptr) {
 					sector := transmute(int)command.data1
 					string_data := (transmute([^]u8)command.data2)[:command.data3]
 					if valid_user_slice(string_data) {
-						// sata writes to physical addresses with DMA. faults won't throw a #PF as we would expect them to. pre-fault the destination
+						// prefault the destination so we don't fault with any important locks held in the sata driver
 						cmd_write_target.header.pending = false
 						intrinsics.atomic_thread_fence(.Release)
 						slice.zero(string_data)
-						kprintfln_exclusive("calling sata with read(%d, %p[:%d])", sector, raw_data(string_data), len(string_data))
 						read_bytes, sata_error := sata_read(sector, string_data)
 						header := cmd_write_target.header
 						header.complete = true
 						header.pending = false
-						kprintfln_exclusive("read sata results %v %v", read_bytes, sata_error)
 						switch sata_error {
 							case .OK:
 								header.status = .OK
@@ -413,7 +472,7 @@ usermode_code :: proc "contextless" () {
 	intrinsics.atomic_store_explicit(&syscommands.commands[0].header, {
 		opcode = .PRINT_STRING,
 		complete = false,
-		pending = true,
+		// pending = true,
 	}, .Release)
 	syscall_exec()
 	/*
@@ -438,9 +497,6 @@ usermode_code :: proc "contextless" () {
 			pause()
 		}
 	}
-
-	fake_function_echo := transmute(proc "contextless" (arg: string)) u64(0x000000014A0000D2)
-	fake_function_echo(usermode_test_string)
 
 	bad_addr := cast(proc "contextless" ())rawptr(uintptr(u16(sector[510]) << 8 | u16(sector[511])))
 	bad_addr()

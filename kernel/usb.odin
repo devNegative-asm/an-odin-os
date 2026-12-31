@@ -124,9 +124,21 @@ UsbCommandPage :: struct #align(64) {
 }
 #assert(size_of(UsbCommandPage) == 4096)
 
+UsbPortStateMachine :: enum {
+	UNKNOWN,
+	DISCONNECTED,
+	CONNECTED,
+	CONNECTED_PENDING_RESET,
+	BAD,
+}
+
 UsbPortInfo :: struct {
 	supported_protocol: XHCI_ExtendedCapabilitySupportedProtocol,
-	speeds: []XHCI_ExtendedCapabilitySupportedProtocol_SpeedId
+	speeds: []XHCI_ExtendedCapabilitySupportedProtocol_SpeedId,
+	state_machine: UsbPortStateMachine,
+	timeout_counter: int,
+	reported_speed_tx: int,
+	reported_speed_rx: int,
 }
 
 UsbController :: struct {
@@ -135,11 +147,16 @@ UsbController :: struct {
 	dcbaap: VirtualPhysicalPagesPair,
 	device_context_objects: VirtualPhysicalPagesPair,
 	port_info: []UsbPortInfo,
+	port_control: []UsbPortControl,
+	interrupters: []UsbInterruptRegisterSet,
 	command_ring: []UsbTRB,
-	command_ring_cycle_state: bool,
+	event_ring: []UsbTRB,
+	event_ring_index: int,
 	command_ring_enqueue_index: int,
 	command_ring_dequeue_index: int,
 	doorbell_registers: ^XHCI_DoorbellArray,
+	command_ring_cycle_state: bool,
+	event_ring_cycle_state: bool,
 }
 UsbEventRingSegmentTableEntry :: struct {
 	// low 6 bits are reserved, so 64 byte aligned
@@ -318,6 +335,7 @@ XHCI_ExtendedCapability :: struct #raw_union {
 	header: XHCI_ExtendedCapabilityPointer,
 	supported_protocol: XHCI_ExtendedCapabilitySupportedProtocol
 }
+UsbPortLinkState :: enum u8 {U0, U1, U2, U3, DISABLED, RXDETECT, INACTIVE, POLLING, RECOVERY, HOT_RESET, COMPLIANCE_MODE, TEST_MODE, RESUME_STATE = 15}
 UsbPortStatusAndControl :: bit_field u32 {
 	current_connect_status: bool | 1,
 	// write 1 to disable
@@ -325,7 +343,7 @@ UsbPortStatusAndControl :: bit_field u32 {
 	tunneled_mode: bool | 1,
 	over_current_active: bool | 1,
 	port_reset: bool | 1,
-	port_link_state: enum u8 {U0, U1, U2, U3, DISABLED, RXDETECT, INACTIVE, POLLING, RECOVERY, HOT_RESET, COMPLIANCE_MODE, TEST_MODE, RESUME_STATE = 15} | 4,
+	port_link_state: UsbPortLinkState | 4,
 	// aka PP
 	port_power: bool | 1,
 	port_speed: u8 | 4,
@@ -351,10 +369,26 @@ UsbPortStatusAndControl :: bit_field u32 {
 	device_removable: bool | 1,
 	warm_port_reset: bool | 1,
 }
+// same as portsc, but some fields are reserved and read 0.
 UsbPortStatusAndControlGenT :: bit_field u32 {
-
+	current_connect_status: bool | 1,
+	port_read_enabled_write_disable: bool | 1,
+	tunneled_mode: bool | 1,
+	_: bool | 1,
+	port_reset: bool | 1,
+	port_link_state: UsbPortLinkState | 4,
+	port_power: bool | 1,
+	port_speed: u8 | 4,
+	_: u8 | 2,
+	port_link_state_write_strobe: bool | 1,
+	connect_status_change: bool | 1,
+	_: u8 | 3,
+	port_reset_change: bool | 1,
+	port_link_state_change: bool | 1,
+	_: u8 | 7,
+	device_removable: bool | 1,
 }
-UsbPorts :: struct {
+UsbPortControl :: struct {
 	portsc: struct #raw_union {
 		portsc: UsbPortStatusAndControl,
 		portsc_gent: UsbPortStatusAndControlGenT
@@ -366,6 +400,7 @@ UsbPorts :: struct {
 
 UsbTRB :: struct #raw_union {
 	no_op: TRB_NO_OP,
+	port_status_change: TRB_PORT_STATUS_CHANGE,
 	link: TRB_LINK,
 	command_completion: TRB_COMMAND_COMPLETION
 }
@@ -403,7 +438,7 @@ TRB_COMMAND_COMPLETION :: struct {
 	command_trb_pointer: rawptr,
 	using _: bit_field u64 {
 		command_completion_parameter: u32 | 24,
-		completion_code: u8 | 8,
+		completion_code: UsbTrbCompletionCode | 8,
 		cycle: bool | 1,
 		_: u32 | 9,
 		type: UsbTRBType | 6,
@@ -411,7 +446,59 @@ TRB_COMMAND_COMPLETION :: struct {
 		slot_id: u8 | 8,
 	}
 }
-
+TRB_PORT_STATUS_CHANGE :: struct {
+	using low: bit_field u64 {
+		_: u32 | 24,
+		port_id: u8 | 8,
+	},
+	using high: bit_field u64 {
+		_: u32 | 24,
+		completion_code: UsbTrbCompletionCode | 8,
+		cycle: bool | 1,
+		_: u16 | 9,
+		type: UsbTRBType | 6,
+	}
+}
+UsbTrbCompletionCode :: enum u8 {
+	INVALID,
+	SUCCESS,
+	DATA_BUFFER_ERROR,
+	BABBLE_DETECTED,
+	TRANSACTION_ERROR,
+	TRB_ERROR,
+	STALL_ERROR,
+	RESOURCE_ERROR,
+	BANDWIDTH_ERROR,
+	NO_SLOTS_AVAILABLE,
+	INVALID_STREAM_TYPE,
+	SLOT_NOT_ENABLED,
+	ENDPOINT_NOT_ENABLED,
+	SHORT_PACKET,
+	RING_UNDERRUN,
+	RING_OVERRUN,
+	VF_EVENT_RING_FULL,
+	PARAMETER_ERROR,
+	BANDWIDTH_OVERRUN,
+	CONTEXT_STATE_ERROR,
+	NO_PING_RESPONSE,
+	EVENT_RING_FULL,
+	INCOMPATIBLE_DEVICE,
+	MISSED_SERVICE,
+	COMMAND_RING_STOPPED,
+	COMMAND_ABORTED,
+	STOPPED,
+	STOPPED_LENGTH_INVLD,
+	STOPPED_PACKET_SHORT,
+	MAX_EXIT_LTNCY_2LARG,
+	ISOCH_BUFFER_OVERRUN = 31,
+	EVENT_LOST_ERROR,
+	UNDEFINED_ERROR,
+	INVALID_STREAM_ID,
+	SECONDARY_BANDWIDTH,
+	SPLIT_TRANSACTION,
+}
+#assert(u32(UsbTrbCompletionCode.MAX_EXIT_LTNCY_2LARG) == 29)
+#assert(u32(UsbTrbCompletionCode.SPLIT_TRANSACTION) == 36)
 UsbTRBType :: enum u8 {
 	// transfer ring only, except for link which can also go in the command ring.
 	NORMAL = 1,
@@ -747,12 +834,12 @@ init_usb :: proc() {
 			}
 			extended_caps_next_offset = uintptr(extended_cap_header.next_pointer) * 4
 		}
-		port_slc := (cast([^]UsbPorts)(operational_addr + 0x400))[:xhci_config.hcs_params_1.max_ports]
-		for &port_addr, port_index in port_slc {
-			port :UsbPorts= intrinsics.volatile_load(&port_addr)
-			screenlogf("port %d portsc? %08x\n", port_index, transmute(u32)port.portsc)
-		}
-		
+		port_slc := (cast([^]UsbPortControl)(operational_addr + 0x400))[:xhci_config.hcs_params_1.max_ports]
+		xhci_device.port_control = port_slc
+		xhci_device.interrupters = interrupters
+		xhci_device.event_ring_index = 1
+		xhci_device.event_ring = event_ring
+		xhci_device.event_ring_cycle_state = true
 		// the command queue should start running. On hardware this sets the command_ring_running bit, QEMU does not emulate this correctly. https://gitlab.com/qemu-project/qemu/-/work_items/5305
 		SKIP_USB3_CRR_CHECK :: #config(SKIP_USB3_CRR_CHECK, true)
 		when !SKIP_USB3_CRR_CHECK {
@@ -773,8 +860,162 @@ init_usb :: proc() {
 			}
 			pause()
 		}
+	}
+}
+
+usb_poll :: proc(controller: ^UsbController) {
+	for &port_addr, port_index in controller.port_control {
+		port :UsbPortControl= load_by_volatile_cints(&port_addr)
+		port_number := port_index + 1
+		port_meta := &controller.port_info[port_index]
+		portsc := port.portsc.portsc_gent
+
+		for {
+			erdp := &controller.event_ring[controller.event_ring_index]
+			event :UsbTRB
+			// The cycle state bit is in the high half. if we read low first, we could get a partial read.
+			event.no_op.high = intrinsics.volatile_load(&erdp.no_op.high)
+			event.no_op.low = intrinsics.volatile_load(&erdp.no_op.low)
+			if event.no_op.cycle == controller.event_ring_cycle_state {
+				intrinsics.volatile_store(&controller.interrupters[0].erdp, {event_ring_dequeue_pointer = erdp})
+				if event.no_op.type == .PORT_STATUS_CHANGE_EVENT {
+					screenlogf("[EVTRB] %v\n", event.port_status_change)
+				} else if event.no_op.type == .NO_OP_COMMAND {
+					screenlogf("[EVTRB] %v\n", event.no_op)
+				}
+				controller.event_ring_index += 1
+				if controller.event_ring_index == len(controller.event_ring) {
+					controller.event_ring_index = 0
+					controller.event_ring_cycle_state = !controller.event_ring_cycle_state
+				}
+			} else {
+				break
+			}
+		}
 		
-		screenlogf("USB setup looking good so far")
+		if portsc.connect_status_change {
+			// Either the port got disconnected, or it cycled from disconnected to connected since the last time we've checked
+			// Or state_machine is UNKNOWN and this could be an initial attach.
+			// tear down the existing context for that port and rebuild it
+			screenlogf("[USB] change detected %d\n", port_number)
+			ack_change := UsbPortStatusAndControl{ connect_status_change = true, port_power = true }
+			if port_meta.state_machine == .CONNECTED_PENDING_RESET {
+				intrinsics.volatile_store(&port_addr.portsc.portsc, ack_change)
+				port = load_by_volatile_cints(&port_addr)
+				portsc = port.portsc.portsc_gent
+			} else {
+				port_meta.state_machine = .DISCONNECTED
+				// It may change one or multiple times. the state of portsc might be stale, but at least it's consistent after this and `connect_status_change` is reset.
+				for portsc.connect_status_change {
+					intrinsics.volatile_store(&port_addr.portsc.portsc, ack_change)
+					port = load_by_volatile_cints(&port_addr)
+					portsc = port.portsc.portsc_gent
+				}
+			}
+		}
+		switch port_meta.state_machine {
+			case .UNKNOWN:
+				port_meta.state_machine = .DISCONNECTED
+			case .DISCONNECTED:
+				if portsc.current_connect_status {
+					reset := UsbPortStatusAndControl{ port_reset = true, port_power = true }
+					intrinsics.volatile_store(&port_addr.portsc.portsc, reset)
+					screenlogf("[USB] Connection detected. initiating reset %d.\n", port_number)
+					port_meta.state_machine = .CONNECTED_PENDING_RESET
+				}
+			case .CONNECTED_PENDING_RESET:
+				if portsc.current_connect_status && portsc.port_read_enabled_write_disable && !portsc.port_reset {
+					ack_reset := UsbPortStatusAndControl{ port_reset_change = true, port_power = true }
+					intrinsics.volatile_store(&port_addr.portsc.portsc, ack_reset)
+					port = load_by_volatile_cints(&port_addr)
+					portsc = port.portsc.portsc_gent
+					port_meta.state_machine = .CONNECTED
+					speed_index := portsc.port_speed
+					// fallback chain: speeds list -> default speeds -> undefined (-1)
+					port_meta.reported_speed_rx = -1
+					port_meta.reported_speed_tx = -1
+					@(static)
+					GEN_T_DEFAULT_SYMMETRIC_SPEEDS: [16]int = {
+						0 = -1,
+						1 = 10_000_000_000,
+						2 = 20_000_000_000,
+						3 = 40_000_000_000,
+						4 = 80_000_000_000,
+						5..=15 = -1,
+					}
+					@(static)
+					GEN_T_DEFAULT_RX_SPEEDS: [16]int = {
+						0..=4 = -1,
+						5 = 40_000_000_000,
+						6 = 80_000_000_000,
+						7 = 40_000_000_000,
+						8 = 120_000_000_000,
+						9..=15 = -1,
+					}
+					@(static)
+					GEN_T_DEFAULT_TX_SPEEDS: [16]int = {
+						0..=4 = -1,
+						5 = 80_000_000_000,
+						6 = 40_000_000_000,
+						7 = 120_000_000_000,
+						8 = 40_000_000_000,
+						9..=15 = -1,
+					}
+					@(static)
+					DEFAULT_SPEED_USB_2_OR_3: [16]int = {
+						0 = -1,
+						1 = 12_000_000,
+						2 = 1_500_000,
+						3 = 480_000_000,
+						4 = 5_000_000_000,
+						5 = 10_000_000_000,
+						// these two are 2X. Do I need to account for that? idk
+						6 = 5_000_000_000,
+						7 = 10_000_000_000,
+						8..=15 = -1,
+					}
+					if len(port_meta.speeds) == 0 {
+						port_meta.reported_speed_rx = DEFAULT_SPEED_USB_2_OR_3[speed_index]
+						port_meta.reported_speed_tx = DEFAULT_SPEED_USB_2_OR_3[speed_index]
+						if "USB " == transmute([4]u8)port_meta.supported_protocol.name_string && port_meta.supported_protocol.major_revision_bcd == 0x04 {
+							if speed_index <= 4 {
+								port_meta.reported_speed_rx = GEN_T_DEFAULT_SYMMETRIC_SPEEDS[speed_index]
+								port_meta.reported_speed_tx = GEN_T_DEFAULT_SYMMETRIC_SPEEDS[speed_index]
+							} else {
+								port_meta.reported_speed_rx = GEN_T_DEFAULT_RX_SPEEDS[speed_index]
+								port_meta.reported_speed_tx = GEN_T_DEFAULT_TX_SPEEDS[speed_index]
+							}
+						}
+					} else do for speed in port_meta.speeds {
+						if speed.protocol_speed_id_value == speed_index {
+							reported_speed := int(speed.speed_id_mantissa) * (
+								speed.protocol_speed_id_exponent == .bPS ? 1
+								: speed.protocol_speed_id_exponent == .KbPS ? 1_000
+								: speed.protocol_speed_id_exponent == .MbPS ? 1_000_000
+								: 1_000_000_000
+							)
+							if speed.psi_type == .ASYMMETRIC_RX || speed.psi_type == .SYMMETRIC {
+								port_meta.reported_speed_rx = reported_speed
+							}
+							if speed.psi_type == .ASYMMETRIC_TX || speed.psi_type == .SYMMETRIC {
+								port_meta.reported_speed_tx = reported_speed
+							}
+						}
+					}
+					screenlogf("[USB] Reset succeeded %d. TX=%d RX=%d\n", port_number, port_meta.reported_speed_tx, port_meta.reported_speed_rx)
+				} else {
+					port_meta.timeout_counter += 1
+					if port_meta.timeout_counter == 500 {
+						port_meta.timeout_counter = 0
+						port_meta.state_machine = .DISCONNECTED
+					}
+				}
+			case .BAD:
+			case .CONNECTED:
+
+		}
+		
+		
 	}
 }
 
@@ -848,7 +1089,6 @@ ensure_mmio_addr_range_is_noncacheable :: proc (start: uintptr, #any_int size: u
 			page_lv_1.pat, page_lv_1.write_through, page_lv_1.cache_disable = cache_bools(.UNCACHEABLE)
 			flush_tlb(rawptr(addr))
 		}
-
 	}
 }
 

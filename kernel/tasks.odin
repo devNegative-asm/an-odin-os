@@ -3,8 +3,14 @@ package kernel
 import "base:intrinsics"
 import "core:mem"
 import "core:slice"
+FreeOnFaultList :: struct {
+	pointer: rawptr,
+	next: ^FreeOnFaultList,
+}
 KernelTask :: struct {
 	stack_start: ^[4*4096]u8,
+	syscall_index: int,
+	free_on_fault: ^FreeOnFaultList,
 	stack_pointer: u64,
 	base_pointer: u64,
 	page_table_base: ^PageMapLevel4,
@@ -69,6 +75,7 @@ UserTask :: struct {
 		value: uintptr,
 		pointer: ^SysCommandPage
 	},
+	syscall_user_stack, syscall_user_rip: uintptr
 }
 Task :: union {
 	^KernelTask,
