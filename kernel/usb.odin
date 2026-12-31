@@ -124,11 +124,17 @@ UsbCommandPage :: struct #align(64) {
 }
 #assert(size_of(UsbCommandPage) == 4096)
 
+UsbPortInfo :: struct {
+	supported_protocol: XHCI_ExtendedCapabilitySupportedProtocol,
+	speeds: []XHCI_ExtendedCapabilitySupportedProtocol_SpeedId
+}
+
 UsbController :: struct {
 	pci_address: PciAddress,
 	command_ring_mem: VirtualPhysicalPagesPair,
 	dcbaap: VirtualPhysicalPagesPair,
 	device_context_objects: VirtualPhysicalPagesPair,
+	port_info: []UsbPortInfo,
 	command_ring: []UsbTRB,
 	command_ring_cycle_state: bool,
 	command_ring_enqueue_index: int,
@@ -287,6 +293,16 @@ XHCI_ExtendedCapabilitySupportedProtocol :: bit_field [4]u32 {
 	protocol_defined: u16 | 12,
 	protocol_speed_id_count: u8 | 4,
 }
+XHCI_ExtendedCapabilityLegacySupport :: bit_field [2]u32 {
+	capability_id: XHCI_ExtendedCapabilityId | 8,
+	next_pointer: u8 | 8,
+	bios_owned_semaphore: bool | 1,
+	_: u8 | 7,
+	os_owned_semaphore: bool | 1,
+	_: u8 | 7,
+	// this thing has a bunch of SMI flags that I don't really care about.
+	usblegctlsts: u32 | 32,
+}
 XHCI_ExtendedCapabilitySupportedProtocol_SpeedId :: bit_field u32 {
 	// If a device is attached that operates at the bit rate defined by this PSI Dword, then the value of this field shall be reported in the Port Speed field of PORTSC register (section 5.4.8) of a compatible port.
 	// basically that means if you treat this number as an index into an enumerated array, the PORTC has the enum value and this is the array.
@@ -301,6 +317,49 @@ XHCI_ExtendedCapabilitySupportedProtocol_SpeedId :: bit_field u32 {
 XHCI_ExtendedCapability :: struct #raw_union {
 	header: XHCI_ExtendedCapabilityPointer,
 	supported_protocol: XHCI_ExtendedCapabilitySupportedProtocol
+}
+UsbPortStatusAndControl :: bit_field u32 {
+	current_connect_status: bool | 1,
+	// write 1 to disable
+	port_read_enabled_write_disable: bool | 1,
+	tunneled_mode: bool | 1,
+	over_current_active: bool | 1,
+	port_reset: bool | 1,
+	port_link_state: enum u8 {U0, U1, U2, U3, DISABLED, RXDETECT, INACTIVE, POLLING, RECOVERY, HOT_RESET, COMPLIANCE_MODE, TEST_MODE, RESUME_STATE = 15} | 4,
+	// aka PP
+	port_power: bool | 1,
+	port_speed: u8 | 4,
+	port_indicator_control: enum u8 {OFF, AMBER, GREEN, UNDEFINED} | 2,
+	// writes don't update port_link_state unless this is true.
+	port_link_state_write_strobe: bool | 1,
+	// set when `current_connect_status` or `cold_attach_status` changes. write 1 to clear
+	connect_status_change: bool | 1,
+	// write 1 to clear. most of these are write 1 to clear.
+	port_enabled_disabled_change: bool | 1,
+	// write 1 to clear. Reserved on USB2 ports
+	warm_port_reset_change: bool | 1,
+	over_current_change: bool | 1,
+	port_reset_change: bool | 1,
+	port_link_state_change: bool | 1,
+	port_config_error_change: bool | 1,
+	cold_attach_status: bool | 1,
+	// write 1 to enable
+	wake_on_connect_enable: bool | 1,
+	wake_on_disconnect_enable: bool | 1,
+	wake_on_over_current_enable: bool | 1,
+	_: u8 | 2,
+	device_removable: bool | 1,
+	warm_port_reset: bool | 1,
+}
+UsbPortStatusAndControlGenT :: bit_field u32 {
+
+}
+UsbPorts :: struct {
+	portsc: struct #raw_union {
+		portsc: UsbPortStatusAndControl,
+		portsc_gent: UsbPortStatusAndControlGenT
+	},
+	others: [3]u32
 }
 
 // transfer request block
@@ -404,10 +463,65 @@ usb_globals: struct {
 	usb_devices: [dynamic; 16]UsbController,
 
 }
+PCI_VENDOR_INTEL :: 0x8086
+// https://github.com/torvalds/linux/blob/f69035c81d74357401522b7e4275fa6d7f482a85/drivers/usb/host/pci-quirks.c#L1047
+// ^ my computer does that, so it gets implemented :)
+// hey, if it works on my machine...
+intel_ehci_xhci_handover :: proc() {
+	executed_handoff := false
+	for &xhci_device in usb_globals.xhci_controllers {
+		addr := xhci_device.pci_address
+		addr.offset = 0x00
+		vendor_and_device := transmute(PCIHeaderOffset0)read_pci(addr)
+		if vendor_and_device.vendor_id != PCI_VENDOR_INTEL do continue
+		addr.offset = 0x2C
+		subsystem := transmute(PCIHeaderOffset2C)read_pci(addr)
+		if subsystem.subsystem_vendor_id == 0x104d && subsystem.subsystem_id == 0x90a8 {
+			continue
+		}
+		ehci_partner_exists := false
+		for ehci_controller in usb_globals.ehci_controllers {
+			companion_addr := ehci_controller.pci_address
+			companion_addr.offset = 0x00
+			companion_vendor_and_device := transmute(PCIHeaderOffset0)read_pci(companion_addr)
+			if companion_vendor_and_device.vendor_id == PCI_VENDOR_INTEL {
+				ehci_partner_exists = true
+				break
+			}
+		}
+		if !ehci_partner_exists do continue
+		PORT_ROUTING_REGISTER :: 0xD0
+		PORT_ROUTING_2_0_MASK :: 0xD4
+		PORT_SUPERSPEED_ENABLE :: 0xD8
+		PORT_ROUTING_3_0_MASK :: 0xDC
+		addr.offset = PORT_ROUTING_3_0_MASK
+		superspeed_mask := read_pci(addr)
+		addr.offset = PORT_SUPERSPEED_ENABLE
+		write_pci(addr, superspeed_mask)
+		superspeed_actual :u32= read_pci(addr)
+		addr.offset = PORT_ROUTING_2_0_MASK
+		routing_mask := read_pci(addr)
+		addr.offset = PORT_ROUTING_REGISTER
+		write_pci(addr, routing_mask)
+		swapped_actual :u32= read_pci(addr)
+		screenlogf("attempted %04x ports to xHC and enabled SS on %04x\n", routing_mask, superspeed_mask)
+		screenlogf("swapped %04x ports to xHC and enabled SS on %04x\n", swapped_actual, superspeed_actual)
+		executed_handoff = true
+	}
+	if executed_handoff {
+		time_now := rdtsc()
+		// wait ~125ms for any ports disconnected by this handoff to reconnect.
+		// if we don't wait, portsc.current_connect_status reads false.
+		for rdtsc() < time_now + u64(interrupt_globals.tsc_frequency) / 8 {
+			hlt()
+		}
+	}
+}
 
-init_usb :: proc(rsp: uintptr) {
+init_usb :: proc() {
 	paging_success, page_existed: bool
 	page: ^PageEntryLevel1
+	screenlogf("%d USB2 controllers found\n", len(usb_globals.ehci_controllers))
 	screenlogf("%d USB3 controllers found\n", len(usb_globals.xhci_controllers))
 	for &xhci_device in usb_globals.xhci_controllers {
 		addr := xhci_device.pci_address
@@ -439,9 +553,35 @@ init_usb :: proc(rsp: uintptr) {
 		operational_addr := (base_addr + uintptr(xhci_config.caplength))
 		operational_registers := cast(^XHCI_Operational)operational_addr
 		ensure_mmio_addr_range_is_noncacheable(operational_addr, size_of(XHCI_Operational))
+
+		// BIOS handoff, if applicable
+		extended_cap_addr := base_addr
+		extended_caps_next_offset := uintptr(xhci_config.hccparams1.xhci_extended_capabilities_pointer) * 4
+		for extended_caps_next_offset != 0 {
+			extended_cap_addr = extended_cap_addr + extended_caps_next_offset
+			ensure_mmio_addr_range_is_noncacheable(extended_cap_addr, 4)
+			extended_cap_header :XHCI_ExtendedCapabilityPointer= intrinsics.volatile_load(cast(^XHCI_ExtendedCapabilityPointer)extended_cap_addr)
+			if extended_cap_header.capability_id == .USB_LEGACY_SUPPORT {
+				ensure_mmio_addr_range_is_noncacheable(extended_cap_addr, size_of(XHCI_ExtendedCapabilityLegacySupport))
+				capsptr := cast(^XHCI_ExtendedCapabilityLegacySupport)extended_cap_addr
+				caps := load_by_volatile_cints(capsptr)
+				screenlogf("legacy support detected. BIOS owned? %v\n", caps.bios_owned_semaphore)
+				// USBLEGSUP specifically allows byte-granularity writes
+				direct_store_low_u8(rawptr(extended_cap_addr + 3), 1)
+				time_now := rdtsc()
+				for rdtsc() < time_now + u64(interrupt_globals.tsc_frequency) {
+					caps = load_by_volatile_cints(capsptr)
+					if caps.os_owned_semaphore && !caps.bios_owned_semaphore {
+						break
+					}
+					pause()
+				}
+			}
+			extended_caps_next_offset = uintptr(extended_cap_header.next_pointer) * 4
+		}
+
 		registers := load_by_volatile_cints(operational_registers)
 		
-		kprintfln_exclusive("addr %p : %#v\noperational =%#v", rawptr(base_addr), xhci_config, operational_registers)
 		wait_for_ready(&operational_registers.usb_status)
 		intrinsics.volatile_store(&operational_registers.usb_command, XHCI_OperationalCommandRegister{
 			run_stop = false,
@@ -571,8 +711,9 @@ init_usb :: proc(rsp: uintptr) {
 		usb_issue_trb(&xhci_device, nop)
 
 		// while that is processing the TRB, let's read the extended capabilities
-		extended_cap_addr := base_addr
-		extended_caps_next_offset := uintptr(xhci_config.hccparams1.xhci_extended_capabilities_pointer) * 4
+		xhci_device.port_info = make([]UsbPortInfo, xhci_config.hcs_params_1.max_ports)
+		extended_cap_addr = base_addr
+		extended_caps_next_offset = uintptr(xhci_config.hccparams1.xhci_extended_capabilities_pointer) * 4
 		for extended_caps_next_offset != 0 {
 			extended_cap_addr = extended_cap_addr + extended_caps_next_offset
 			ensure_mmio_addr_range_is_noncacheable(extended_cap_addr, 4)
@@ -585,19 +726,33 @@ init_usb :: proc(rsp: uintptr) {
 					screenlogf("supported protocol %02x.%02x '%04s'\n  offset=%d, count=%d. speed counts=%d\n",
 						caps.major_revision_bcd, caps.minor_revision_bcd, transmute([4]u8)caps.name_string, caps.compatible_port_offset, caps.compatible_port_count,
 						caps.protocol_speed_id_count)
+					speeds := slice.from_ptr(
+						cast([^]XHCI_ExtendedCapabilitySupportedProtocol_SpeedId)(extended_cap_addr + size_of(XHCI_ExtendedCapabilitySupportedProtocol)),
+						int(caps.protocol_speed_id_count)
+					)
+					for ind in 0..<caps.compatible_port_count {
+						xhci_device.port_info[int(caps.compatible_port_offset) - 1 + int(ind)] = {
+							supported_protocol = caps,
+							speeds = speeds
+						}
+					}
+					ensure_mmio_addr_range_is_noncacheable(uintptr(raw_data(speeds[:])), len(slice.to_bytes(speeds)))
 					if caps.protocol_speed_id_count != 0 {
-						ensure_mmio_addr_range_is_noncacheable(extended_cap_addr + size_of(XHCI_ExtendedCapabilitySupportedProtocol), 4 * uintptr(caps.protocol_speed_id_count))
 						for speed_id_index in 0..<caps.protocol_speed_id_count {
 							speed_id_ptr := extended_cap_addr + size_of(XHCI_ExtendedCapabilitySupportedProtocol) + 4 * uintptr(speed_id_index)
 							speed_id :XHCI_ExtendedCapabilitySupportedProtocol_SpeedId = intrinsics.volatile_load(cast(^XHCI_ExtendedCapabilitySupportedProtocol_SpeedId)speed_id_ptr)
 							screenlogf("    speed id %d. speed=%d%v, psi=%v, duplex=%v, link=%v\n", speed_id.protocol_speed_id_value, speed_id.speed_id_mantissa, speed_id.protocol_speed_id_exponent, speed_id.psi_type, speed_id.duplex, speed_id.link_protocol)
 						}
 					}
-
 			}
 			extended_caps_next_offset = uintptr(extended_cap_header.next_pointer) * 4
 		}
-
+		port_slc := (cast([^]UsbPorts)(operational_addr + 0x400))[:xhci_config.hcs_params_1.max_ports]
+		for &port_addr, port_index in port_slc {
+			port :UsbPorts= intrinsics.volatile_load(&port_addr)
+			screenlogf("port %d portsc? %08x\n", port_index, transmute(u32)port.portsc)
+		}
+		
 		// the command queue should start running. On hardware this sets the command_ring_running bit, QEMU does not emulate this correctly. https://gitlab.com/qemu-project/qemu/-/work_items/5305
 		SKIP_USB3_CRR_CHECK :: #config(SKIP_USB3_CRR_CHECK, true)
 		when !SKIP_USB3_CRR_CHECK {
@@ -680,8 +835,9 @@ usb_issue_trb :: proc(controller: ^UsbController, trd: ..UsbTRB) -> (success: bo
 	return true
 }
 
-ensure_mmio_addr_range_is_noncacheable :: proc (start: uintptr, size: uintptr) {
+ensure_mmio_addr_range_is_noncacheable :: proc (start: uintptr, #any_int size: uintptr) {
 	index := start >> 12
+	if size == 0 do return
 	end_index := (start + size - 1) >> 12
 	for i := index; i <= end_index; i += 1 {
 		addr := i << 12

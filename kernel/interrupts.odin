@@ -804,7 +804,14 @@ ud_trap_interrupt_entry :: proc "naked" () -> ! {
 	// interrupt_restore_everything()
 }
 
-page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_address: rawptr, faulting_rip: uintptr) {
+FakeFunctionAddr :: bit_field u64 {
+	checksum: u8Hex | 8,
+	function: u16 | 16,
+	fake_function_magic: u8Hex | 8,
+	reserved_one: u8 | 1,
+	reserved_zero: u32 | 31,
+}
+page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_address: rawptr, register_file: ^TaskRegisterFile) {
 	PageFaultErrorCode :: bit_field u64 {
 		page_was_present: bool | 1,
 		page_access_was_write: bool | 1,
@@ -816,6 +823,41 @@ page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_
 		shadow_stack: bool | 1,
 	}
 	error := transmute(PageFaultErrorCode)error_code
+	// funny idea: allow the user mode program to simply "call" a kernel function by calling an address out of bounds of what the user can access
+	faulting_rip := u64(register_file.rip)
+	if error.fault_was_in_user_mode && error.instruction_fetch {
+		fake_function := transmute(FakeFunctionAddr)faulting_rip
+		if fake_function.reserved_zero == 0 && fake_function.reserved_one == 1 && fake_function.fake_function_magic == 0x4A {
+			checksum_bytes := transmute([8]u8Hex)faulting_rip
+			checksum :u8Hex= 0
+			for ck in checksum_bytes {
+				checksum ~= ck
+			}
+			if checksum == 0x99 {
+				user_stack_pointer := register_file.rsp
+				if valid_user_slice_explicit(user_stack_pointer, 8) && user_stack_pointer % 8 == 0 {
+					return_address := (transmute(^u64)user_stack_pointer)^
+					register_file.rip = return_address
+					register_file.rsp += 8
+
+					switch fake_function.function {
+						case 0:
+							arg_base := register_file.rdi
+							arg_len := register_file.rsi
+							str := ((transmute([^]u8)arg_base)[:arg_len])
+							if valid_user_slice(str) {
+								kprint(cast(string)str)
+							} else {
+								register_file.rax = u64(SysErrorCode.INVALID_RANGE)
+							}
+							return
+						case:
+							register_file.rax = u64(SysErrorCode.INVALID_OPCODE)
+					}
+				}
+			}
+		}
+	}
 
 	kprint_exclusive("page fault. attempting to handle\n")
 	if (!error.fault_was_in_user_mode) && (!error.page_was_present) && (!kernel_heap_finalized) {
@@ -833,18 +875,18 @@ page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_
 		identity_map_page(u64(fault_addr)>>12, .WRITE_BACK, allow_execute = false)
 		return
 	}
-	kprint_exclusive("Page fault ", fault_virtual_address, "\n",
-		 "	page_was_present = ", error.page_was_present, "\n",
-		 "	page_access_was_write = ", error.page_access_was_write, "\n",
-		 "	fault_was_in_user_mode = ", error.fault_was_in_user_mode, "\n",
-		 "	invalid_page_or_addr = ", error.invalid_page_or_addr, "\n",
-		 "	instruction_fetch = ", error.instruction_fetch, "\n",
-		 "	protection_key_violation = ", error.protection_key_violation, "\n",
-		 "	shadow_stack = ", error.shadow_stack, "\n",
-		 "	error code = ", error_code, "\n",
-		 "	faulting rip = ", rawptr(faulting_rip), "\n",
+	kprint_exclusive("Page fault ", fault_virtual_address, "\n"+
+		" page_was_present = ", error.page_was_present, "\n"+
+		" page_access_was_write = ", error.page_access_was_write, "\n"+
+		" fault_was_in_user_mode = ", error.fault_was_in_user_mode, "\n"+
+		" invalid_page_or_addr = ", error.invalid_page_or_addr, "\n"+
+		" instruction_fetch = ", error.instruction_fetch, "\n"+
+		" protection_key_violation = ", error.protection_key_violation, "\n"+
+		" shadow_stack = ", error.shadow_stack, "\n"+
+		" error code = ", error_code, "\n"+
+		" faulting rip = ", rawptr(uintptr(faulting_rip)), "\n"
 	)
-	debug_print_faulting_rip_location("#PF ", error_code, rawptr(faulting_rip))
+	debug_print_faulting_rip_location("#PF ", error_code, rawptr(uintptr(faulting_rip)))
 
 	hcf()
 
@@ -853,22 +895,24 @@ page_fault_interrupt_body :: proc "contextless" (error_code: u64, fault_virtual_
 }
 
 page_fault_interrupt_entry :: proc "naked" () -> ! {
-	(asm ()  [#volatile, #preserve %rax, #align_stack]{
-		push %rax
+	(asm ()  [#volatile, #preserve %rax]{
+		xchg [%rsp], %rax
+		// this goes above and beyond red-zone. please don't interrupt me
+		mov [%rsp - (1024 - 6*8 + 8)], %rax
 		mov %rax, %cr2
+		mov [%rsp - (1024 - 6*8 + 2*8)], %rax
+		pop %rax
 	})()
 	interrupt_save_everything()
-	error_code, fault_virtual_address, faulting_rip:= (asm () -> (error_code: u64, fault_virtual_address: rawptr, faulting_rip: uintptr) [#volatile, #preserve %rax]{
-		mov error_code, [%rbp + 128]
-		mov faulting_rip, [%rbp + 136]
-		mov fault_virtual_address, %rax
+	error_code, fault_virtual_address, register_file:= (asm () -> (error_code: u64, fault_virtual_address: rawptr, register_file: ^TaskRegisterFile) [#volatile, #align_stack]{
+		sub %rsp, 16
+		pop fault_virtual_address
+		pop error_code
+		mov register_file, %rsp
 	})()
-	page_fault_interrupt_body(error_code, fault_virtual_address, faulting_rip)
+	faulting_rip := register_file.rip
+	page_fault_interrupt_body(error_code, fault_virtual_address, register_file)
 	interrupt_restore_everything()
-	(asm ()  [#volatile, #preserve %rax, #align_stack]{
-		pop %rax
-		add %rsp, 8
-	})()
 	iretq()
 }
 

@@ -170,7 +170,7 @@ syscall_entry_phase_3 :: proc "contextless" (user_stack: uintptr, user_rip: uint
 	sysret_hatch(user_rip, transmute(u64)USERMODE_FLAGS, user_stack, 0)
 }
 
-valid_user_address :: proc(#any_int address: i64) -> bool {
+valid_user_address :: proc "contextless" (#any_int address: i64) -> bool {
 	canonical := (address << 16) >> 16
 	address_bits := ((1 << 48) - 1) & address
 	return address == canonical && address_bits >= MIN_USERMODE_ADDRESS
@@ -179,15 +179,15 @@ valid_user_slice :: proc {
 	valid_user_slice_explicit,
 	valid_user_slice_genslice,
 }
-valid_user_slice_slice :: proc(slc: []u8) -> bool {
+valid_user_slice_slice :: proc "contextless" (slc: []u8) -> bool {
 	return #force_inline valid_user_slice_explicit(uintptr(raw_data(slc)), len(slc))
 }
-valid_user_slice_genslice :: proc(slc: $S/[]$T) -> bool {
+valid_user_slice_genslice :: proc "contextless" (slc: $S/[]$T) -> bool {
 	new_len, overflowed := intrinsics.overflow_mul(len(slc), size_of(T))
 	if overflowed do return false
 	return #force_inline valid_user_slice_explicit(uintptr(raw_data(slc)), new_len)
 }
-valid_user_slice_explicit :: proc(#any_int address: i64, #any_int length: i64) -> bool {
+valid_user_slice_explicit :: proc "contextless" (#any_int address: i64, #any_int length: i64) -> bool {
 	end_addr, overflowed := intrinsics.overflow_add(u64(address), u64(length - 1))
 	return length == 0 || (valid_user_address(address) && length > 0 && length < (1 << 48) && valid_user_address(i64(end_addr)) && !overflowed)
 }
@@ -439,7 +439,10 @@ usermode_code :: proc "contextless" () {
 		}
 	}
 
-	bad_addr := cast(^u8)uintptr(u16(sector[510]) << 8 | u16(sector[511]))
-	bad_addr^ = 1
+	fake_function_echo := transmute(proc "contextless" (arg: string)) u64(0x000000014A0000D2)
+	fake_function_echo(usermode_test_string)
+
+	bad_addr := cast(proc "contextless" ())rawptr(uintptr(u16(sector[510]) << 8 | u16(sector[511])))
+	bad_addr()
 	return
 }

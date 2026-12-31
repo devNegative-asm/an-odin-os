@@ -58,6 +58,16 @@ PciAddress :: bit_field u32 {
 }
 
 
+PCIHeaderOffset2C :: struct {
+	subsystem_vendor_id: u16 `fmt:"04x"`,
+	subsystem_id: u16 `fmt:"04x"`,
+}
+
+PCIHeaderOffset0 :: struct {
+	vendor_id: u16 `fmt:"04x"`,
+	device_id: u16 `fmt:"04x"`,
+}
+
 PCIHeaderOffset4 :: struct {
 	command: PciCommand,
 	status: PciStatus,
@@ -837,7 +847,7 @@ sata_transfer :: proc(sector: int, data: []u8, is_write: bool) -> (bytes_copied:
 		taskfile_status := &port.tfd
 		wait_for_not_busy: {
 			for i in 0..<SATA_COMMAND_TIMEOUT {
-				task_file := intrinsics.atomic_load(&port.tfd)
+				task_file := intrinsics.volatile_load(&port.tfd)
 				if !(task_file.data_transfer_requested || task_file.busy) {
 					break wait_for_not_busy
 				}
@@ -950,7 +960,7 @@ bit_field_set_then_poll :: proc "contextless" (source: ^$T, $name: string, value
 	intrinsics.atomic_thread_fence(.Release)
 	for i in 0..<SATA_COMMAND_TIMEOUT {
 		output_mask :u32: (1<<intrinsics.type_field_bit_size(U, dest_name)) - 1
-		output_data := transmute(u32)intrinsics.atomic_load(dest)
+		output_data := transmute(u32)intrinsics.volatile_load(dest)
 		output_data = (output_data >> intrinsics.type_field_bit_offset(U, dest_name)) & output_mask
 		exp: u32
 		(cast(^E)&exp)^ = expected

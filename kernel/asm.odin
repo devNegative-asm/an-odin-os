@@ -41,6 +41,30 @@ enable_interrupts :: asm() [#volatile] {
 disable_interrupts :: asm() [#volatile] {
 	cli
 }
+direct_store_low_u64 :: proc(addr: rawptr, value: any) {
+	assert(runtime.__type_info_of(value.id).size >= 4)
+	val: u64
+	mem.copy_non_overlapping(&val, value.data, 4)
+	intrinsics.volatile_store(cast(^u64)addr, val)
+}
+direct_store_low_u32 :: proc(addr: rawptr, value: any) {
+	assert(runtime.__type_info_of(value.id).size >= 4)
+	val: u32
+	mem.copy_non_overlapping(&val, value.data, 4)
+	intrinsics.volatile_store(cast(^u32)addr, val)
+}
+direct_store_low_u16 :: proc(addr: rawptr, value: any) {
+	assert(runtime.__type_info_of(value.id).size >= 1)
+	val: u16
+	mem.copy_non_overlapping(&val, value.data, 1)
+	intrinsics.volatile_store(cast(^u16)addr, val)
+}
+direct_store_low_u8 :: proc(addr: rawptr, value: any) {
+	assert(runtime.__type_info_of(value.id).size >= 1)
+	val: u8
+	mem.copy_non_overlapping(&val, value.data, 1)
+	intrinsics.volatile_store(cast(^u8)addr, val)
+}
 
 interrupt_save_everything :: asm() [#volatile, #clobber memory, #align_stack, #preserve %rax, #preserve %rcx, #preserve %rdx, #preserve %rbx, #preserve %rbp, #preserve %rsi, #preserve %rdi, #preserve %r8, #preserve %r9, #preserve %r10, #preserve %r11, #preserve %r12, #preserve %r13, #preserve %r14, #preserve %r15] {
 	push %rax
@@ -272,6 +296,9 @@ read_cmos_register :: proc "contextless" (register_number: u8) -> u8 {
 	return in_byte(0x71)
 }
 
+import "core:mem"
+import "base:runtime"
+import "base:intrinsics"
 import "core:time/datetime"
 
 // this doesn't know what timezone so *shrug*

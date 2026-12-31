@@ -16,7 +16,7 @@ YmmRegister :: struct #raw_union {
 	b32x8: [8]f32,
 }
 #assert(size_of(YmmRegister) == 32)
-UserTaskRegisterFile :: struct {
+TaskRegisterFile :: struct {
 	padding: [0x160]u8 `fmt:"-"`,
 	ymm0: YmmRegister `fmt:"-"`,
 	ymm1: YmmRegister `fmt:"-"`,
@@ -57,10 +57,10 @@ UserTaskRegisterFile :: struct {
 }
 UserTaskInterruptStack :: struct #raw_union {
 	blob: [1024]u8,
-	register_file: UserTaskRegisterFile
+	register_file: TaskRegisterFile
 }
 #assert(size_of(intrinsics.type_field_type(UserTaskInterruptStack, "blob")) == 1024)
-#assert(size_of(UserTaskRegisterFile) == 1024)
+#assert(size_of(TaskRegisterFile) == 1024)
 #assert(size_of(UserTaskInterruptStack) == 1024)
 UserTask :: struct {
 	interrupt_stack: UserTaskInterruptStack,

@@ -558,7 +558,8 @@ kmain :: proc "contextless" () {
 
 	kallocator_globals.page_allocator_initialized = true
 	rsp := estimate_rsp()
-	init_usb(uintptr(rsp))
+	intel_ehci_xhci_handover()
+	init_usb()
 
 	last_reported_tick: u64 = 0
 

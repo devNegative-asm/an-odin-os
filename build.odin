@@ -53,7 +53,7 @@ main :: proc() {
 		"build",
 		"kernel",
 		// "-bedrock",
-		"-lifetime-markers",
+		// "-lifetime-markers",
 		"-no-crt",
 		"-build-mode:obj",
 		"-target:freestanding_amd64_sysv",
