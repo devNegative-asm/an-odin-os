@@ -116,19 +116,13 @@ UsbDeviceContext :: struct #align(64) {
 	endpoint_contexts: [31]UsbEndpointContext
 }
 #assert(size_of(UsbDeviceContext) == 1024)
-UsbCommand :: struct #align(16){
-	bytes: [16]u8
-}
-UsbCommandPage :: struct #align(64) {
-	[256]UsbCommand
-}
-#assert(size_of(UsbCommandPage) == 4096)
 
 UsbPortStateMachine :: enum {
 	UNKNOWN,
 	DISCONNECTED,
 	CONNECTED,
 	CONNECTED_PENDING_RESET,
+	WAITING_FOR_ENABLE_SLOT,
 	BAD,
 }
 
@@ -139,6 +133,7 @@ UsbPortInfo :: struct {
 	timeout_counter: int,
 	reported_speed_tx: int,
 	reported_speed_rx: int,
+	listening_addr: uintptr,
 }
 
 UsbController :: struct {
@@ -146,6 +141,7 @@ UsbController :: struct {
 	command_ring_mem: VirtualPhysicalPagesPair,
 	dcbaap: VirtualPhysicalPagesPair,
 	device_context_objects: VirtualPhysicalPagesPair,
+	event_ring_mem: VirtualPhysicalPagesPair,
 	port_info: []UsbPortInfo,
 	port_control: []UsbPortControl,
 	interrupters: []UsbInterruptRegisterSet,
@@ -398,11 +394,23 @@ UsbPortControl :: struct {
 
 // transfer request block
 
-UsbTRB :: struct #raw_union {
+UsbTRB :: struct #align(16) #raw_union {
 	no_op: TRB_NO_OP,
+	enable_slot: TRB_ENABLE_SLOT,
 	port_status_change: TRB_PORT_STATUS_CHANGE,
 	link: TRB_LINK,
 	command_completion: TRB_COMMAND_COMPLETION
+}
+
+TRB_ENABLE_SLOT :: struct {
+	low: bit_field u64 { },
+	using high: bit_field u64 {
+		_: u32 | 32,
+		cycle: bool | 1,
+		_: u32 | 9,
+		type: UsbTRBType | 6,
+		slot_type: u8 | 5,
+	}
 }
 
 TRB_NO_OP :: struct {
@@ -435,7 +443,7 @@ TRB_LINK :: struct {
 
 }
 TRB_COMMAND_COMPLETION :: struct {
-	command_trb_pointer: rawptr,
+	command_trb_pointer: uintptr `fmt:"x"`,
 	using _: bit_field u64 {
 		command_completion_parameter: u32 | 24,
 		completion_code: UsbTrbCompletionCode | 8,
@@ -767,6 +775,7 @@ init_usb :: proc() {
 		}
 		intrinsics.mem_zero(event_ring_mem.virtual.rawptr, 0x10000)
 		event_ring := slice.reinterpret([]UsbTRB, slice.bytes_from_ptr(event_ring_mem.virtual.rawptr, 0x10000))
+		xhci_device.event_ring_mem = event_ring_mem
 		// the dcbaap only used half of its allocation so might as well use the rest for the event ring segment table?
 		erstba := rawptr(dcbaap.physical.uintptr + 2048)
 		event_ring_segment_table := slice.reinterpret([]UsbEventRingSegmentTableEntry, slice.bytes_from_ptr(rawptr(dcbaap.virtual.uintptr + 2048), 2048))
@@ -795,6 +804,12 @@ init_usb :: proc() {
 		nop.no_op.high.cycle = xhci_device.command_ring_cycle_state
 		nop.no_op.high.interrupt_on_completion = false
 		nop.no_op.high.type = .NO_OP_COMMAND
+		port_slc := (cast([^]UsbPortControl)(operational_addr + 0x400))[:xhci_config.hcs_params_1.max_ports]
+		xhci_device.port_control = port_slc
+		xhci_device.interrupters = interrupters
+		xhci_device.event_ring_index = 1
+		xhci_device.event_ring = event_ring
+		xhci_device.event_ring_cycle_state = true
 		usb_issue_trb(&xhci_device, nop)
 
 		// while that is processing the TRB, let's read the extended capabilities
@@ -834,12 +849,7 @@ init_usb :: proc() {
 			}
 			extended_caps_next_offset = uintptr(extended_cap_header.next_pointer) * 4
 		}
-		port_slc := (cast([^]UsbPortControl)(operational_addr + 0x400))[:xhci_config.hcs_params_1.max_ports]
-		xhci_device.port_control = port_slc
-		xhci_device.interrupters = interrupters
-		xhci_device.event_ring_index = 1
-		xhci_device.event_ring = event_ring
-		xhci_device.event_ring_cycle_state = true
+
 		// the command queue should start running. On hardware this sets the command_ring_running bit, QEMU does not emulate this correctly. https://gitlab.com/qemu-project/qemu/-/work_items/5305
 		SKIP_USB3_CRR_CHECK :: #config(SKIP_USB3_CRR_CHECK, true)
 		when !SKIP_USB3_CRR_CHECK {
@@ -853,9 +863,10 @@ init_usb :: proc() {
 		}
 		// Instead wait for the NOP to succeed
 		for {
-			event := intrinsics.volatile_load(&event_ring[0])
-			if event.command_completion.type == .COMMAND_COMPLETION_EVENT {
-				intrinsics.volatile_store(&interrupters[0].erdp, {event_ring_dequeue_pointer = &event_ring[0]})
+			event :UsbTRB= intrinsics.volatile_load(&event_ring[0])
+			if event.command_completion.type == .COMMAND_COMPLETION_EVENT && event.command_completion.cycle == xhci_device.event_ring_cycle_state {
+				screenlogf("NOP [EVTRB] %v\n", event.command_completion)
+				intrinsics.volatile_store(&interrupters[0].erdp, {event_ring_dequeue_pointer = xhci_device.event_ring_mem.physical.rawptr})
 				break
 			}
 			pause()
@@ -864,34 +875,48 @@ init_usb :: proc() {
 }
 
 usb_poll :: proc(controller: ^UsbController) {
+	read_trbs: [dynamic; 32]UsbTRB
+	for i in 0..<cap(read_trbs) {
+		erdp := &controller.event_ring[controller.event_ring_index]
+		event :UsbTRB
+		// The cycle state bit is in the high half. if we read low first, we could get a partial read.
+		event.no_op.high = intrinsics.volatile_load(&erdp.no_op.high)
+		event.no_op.low = intrinsics.volatile_load(&erdp.no_op.low)
+		// kprintfln_exclusive("%v - %v", event.command_completion, controller.event_ring_index)
+		if event.no_op.cycle == controller.event_ring_cycle_state {
+			append(&read_trbs, event)
+			intrinsics.volatile_store(&controller.interrupters[0].erdp, {event_ring_dequeue_pointer = rawptr(
+				controller.event_ring_mem.physical.uintptr + uintptr(controller.event_ring_index * size_of(UsbTRB))
+			)})
+			if event.no_op.type == .PORT_STATUS_CHANGE_EVENT {
+				screenlogf("[EVTRB] %v\n", event.port_status_change)
+			} else if event.no_op.type == .NO_OP_COMMAND {
+				screenlogf("[EVTRB] %v\n", event.no_op)
+			} else if event.no_op.type == .COMMAND_COMPLETION_EVENT {
+				screenlogf("[EVTRB] %v\n", event.command_completion)
+				trb_ptr := uintptr(event.command_completion.command_trb_pointer)
+				command_queue_base := controller.command_ring_mem.physical.uintptr
+				if trb_ptr >= command_queue_base && (trb_ptr - command_queue_base) % size_of(UsbTRB) == 0 && (trb_ptr - command_queue_base)/size_of(UsbTRB) < uintptr(len(controller.command_ring)) {
+					controller.command_ring_dequeue_index = (int(trb_ptr - command_queue_base)/size_of(UsbTRB) + 1) % len(controller.command_ring)
+				}
+			} else {
+				screenlogf("[EVTRB IDK] %v\n", event.no_op)
+			}
+			controller.event_ring_index += 1
+			if controller.event_ring_index == len(controller.event_ring) {
+				controller.event_ring_index = 0
+				controller.event_ring_cycle_state = !controller.event_ring_cycle_state
+			}
+		} else {
+			break
+		}
+	}
 	for &port_addr, port_index in controller.port_control {
 		port :UsbPortControl= load_by_volatile_cints(&port_addr)
 		port_number := port_index + 1
 		port_meta := &controller.port_info[port_index]
 		portsc := port.portsc.portsc_gent
 
-		for {
-			erdp := &controller.event_ring[controller.event_ring_index]
-			event :UsbTRB
-			// The cycle state bit is in the high half. if we read low first, we could get a partial read.
-			event.no_op.high = intrinsics.volatile_load(&erdp.no_op.high)
-			event.no_op.low = intrinsics.volatile_load(&erdp.no_op.low)
-			if event.no_op.cycle == controller.event_ring_cycle_state {
-				intrinsics.volatile_store(&controller.interrupters[0].erdp, {event_ring_dequeue_pointer = erdp})
-				if event.no_op.type == .PORT_STATUS_CHANGE_EVENT {
-					screenlogf("[EVTRB] %v\n", event.port_status_change)
-				} else if event.no_op.type == .NO_OP_COMMAND {
-					screenlogf("[EVTRB] %v\n", event.no_op)
-				}
-				controller.event_ring_index += 1
-				if controller.event_ring_index == len(controller.event_ring) {
-					controller.event_ring_index = 0
-					controller.event_ring_cycle_state = !controller.event_ring_cycle_state
-				}
-			} else {
-				break
-			}
-		}
 		
 		if portsc.connect_status_change {
 			// Either the port got disconnected, or it cycled from disconnected to connected since the last time we've checked
@@ -1012,15 +1037,31 @@ usb_poll :: proc(controller: ^UsbController) {
 				}
 			case .BAD:
 			case .CONNECTED:
-
+				enable_slot := UsbTRB {enable_slot = { type = .ENABLE_SLOT_COMMAND } }
+				if command_addr, ok := usb_issue_trb(controller, enable_slot); ok {
+					port_meta.listening_addr = command_addr
+					port_meta.state_machine = .WAITING_FOR_ENABLE_SLOT
+					screenlogf("port %d listening to %x\n", port_number, port_meta.listening_addr)
+				} else {
+					// command ring is full. we'll try again on the next poll.
+				}
+			case .WAITING_FOR_ENABLE_SLOT:
+				for event_trb in read_trbs {
+					if event_trb.command_completion.type == .COMMAND_COMPLETION_EVENT {
+						if event_trb.command_completion.command_trb_pointer == port_meta.listening_addr {
+							slot := event_trb.command_completion.slot_id
+							screenlogf("port %d @ slot %d\n", port_number, slot)
+							port_meta.listening_addr = 0
+							port_meta.state_machine = .BAD
+						}
+					}
+				}
 		}
-		
-		
 	}
 }
 
 // assuming all incoming trbs are chained to the next except for the last one
-usb_issue_trb :: proc(controller: ^UsbController, trd: ..UsbTRB) -> (success: bool) {
+usb_issue_trb :: proc(controller: ^UsbController, trd: ..UsbTRB) -> (first_trb_physptr: uintptr, success: bool) {
 	cycle_state := controller.command_ring_cycle_state
 	enqueue := controller.command_ring_enqueue_index
 	first_trb := trd[0]
@@ -1028,14 +1069,14 @@ usb_issue_trb :: proc(controller: ^UsbController, trd: ..UsbTRB) -> (success: bo
 	ring_size := len(controller.command_ring)
 	if controller.command_ring == nil {
 		kprintfln_exclusive("error: using a USB controller before it is initialized")
-		return false
+		return 0, false
 	}
 	dequeue := controller.command_ring_dequeue_index
 	trbs_needed := len(trd) + (enqueue + len(trd) >= ring_size ? 1 : 0)
 	// dumb check. optimize it if you want
 	for trb_index in 0..<trbs_needed {
 		if dequeue == (enqueue + trb_index + 1) % ring_size {
-			return false
+			return 0, false
 		}
 	}
 	first_command_index: int
@@ -1073,7 +1114,7 @@ usb_issue_trb :: proc(controller: ^UsbController, trd: ..UsbTRB) -> (success: bo
 	controller.command_ring_enqueue_index = enqueue
 	// ring the doorbell
 	intrinsics.volatile_store(&controller.doorbell_registers.doorbell[0], UsbDoorbellRegister{target = 0})
-	return true
+	return controller.command_ring_mem.physical.uintptr + uintptr(first_command_index * size_of(UsbTRB)), true
 }
 
 ensure_mmio_addr_range_is_noncacheable :: proc (start: uintptr, #any_int size: uintptr) {

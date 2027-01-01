@@ -126,7 +126,11 @@ main :: proc() {
 		"-d", "int,cpu_reset,guest_errors",
 		"-D", "qemu.log",
 		"-vga", "none",
-		"-device", "VGA,edid=on,xres=1920,yres=1080"
+		"-device", "VGA,edid=on,xres=1920,yres=1080",
+		"-trace", "enable=usb_xhci_doorbell_write",
+		"-trace", "enable=usb_xhci_slot_enable",
+		"-trace", "enable=usb_xhci_queue_event",
+		"-trace", "enable=usb_xhci_fetch_trb",
 	}
 	process, _ := os.process_start({
 		command = cmd,
